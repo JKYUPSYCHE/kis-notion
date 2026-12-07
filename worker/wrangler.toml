@@ -1,0 +1,21 @@
+name = "kis-notion"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KIS_CACHE"
+id = "e03cce08ba874b9f99deafde43ab3191"
+
+# KST 09:00-15:55 = UTC 00:00-06:55, Mon-Fri, every 5 min (15:30/15:45 runs capture the close)
+[triggers]
+crons = ["*/5 0-6 * * MON-FRI"]
+
+# Durable Object: serializes order execute (SQLite-backed, Workers Free ok)
+[[durable_objects.bindings]]
+name = "ORDER_GUARD"
+class_name = "OrderGuard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OrderGuard"]

@@ -1,0 +1,1 @@
+{"name":"kis-notion-worker","private":true,"type":"module","scripts":{"test":"node test.js","pretest":"node -e \"require('fs').existsSync('src/ids.js')||require('fs').copyFileSync('src/ids.example.js','src/ids.js')\""}}
