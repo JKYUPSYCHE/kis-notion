@@ -5,7 +5,8 @@
 지표는 한국투자증권(KIS) Open API에서 받은 잔고와 시세로 Cloudflare Workers에서 계산해 Notion에 표시합니다. 보유 종목, 금액, 계좌번호, 비밀값은 저장소에 포함되지 않습니다.
 
 - **구분**: 개인 프로젝트
-- **운영**: 2026.12.04 ~ (실제 ISA 계좌)
+- **개발 기간**: 2026.12.01 ~ 2026.12.07
+- **사용**: 실제 ISA 계좌에서 사용 중
 - **인원**: 1인
 
 <br>
@@ -26,7 +27,7 @@
 
 ## 데모
 
-아래 화면은 모두 가상 데이터입니다.
+[데모 페이지](https://congruous-brochure-dd0.notion.site/Invest-430a3b3c485981b9aa05dfda75b927be)(가상 데이터)
 
 **Overview**: 평가금액, 수익률, 리밸런싱 판정
 
@@ -44,8 +45,6 @@
 **주문**: 미리보기를 확인하고 버튼 한 번으로 주문합니다.
 
 ![리밸런싱 미리보기](docs/img/order.jpg)
-
-Notion 템플릿: https://congruous-brochure-dd0.notion.site/Invest-430a3b3c4859819f8711e0a28510d110 (빈 템플릿. 복제한 뒤 worker를 연결해 사용)
 
 <br>
 
@@ -138,7 +137,7 @@ TWR은 하루 단위로 순유입을 빼고 이어 곱해 구합니다.
 - 주문 중 응답 없이 연결이 끊기면 증권사 주문 내역을 조회해 접수됐는지 확인합니다.
 - 목표 비중이 비어 있거나 종목코드를 찾지 못하면 주문을 막습니다.
 
-### 4. 무료 플랜 호출 한도
+### 4. Workers 무료 플랜 호출 한도
 
 Workers 무료 플랜은 실행 1회마다 외부 호출을 50회까지만 허용합니다. 그래서 여러 주문을 묶음으로 나눠 차례로 실행하도록 해 호출 수가 45회를 넘지 않도록 설정했습니다.
 
@@ -193,6 +192,6 @@ Notion Plus 이상의 유료 플랜이 필요합니다. 버튼의 웹훅 전송�
 
 1. Cloudflare에서 KV 네임스페이스를 만들고 `wrangler.toml`에 그 id를 넣습니다.
 2. `wrangler secret put`으로 `APP`, `APP_SECRET`, `CANO`, `ACNT_PRDT_CD`, `NOTION_TOKEN`, `WEBHOOK_SECRET`을 등록합니다.
-3. Notion 템플릿을 복제하거나 데이터베이스 7개를 직접 만든 뒤 `src/ids.example.js`를 `src/ids.js`로 복사해 ID를 채웁니다.
+3. [Notion 템플릿](https://congruous-brochure-dd0.notion.site/Invest-430a3b3c4859819f8711e0a28510d110)을 복제하거나 데이터베이스 7개를 직접 만든 뒤 `src/ids.example.js`를 `src/ids.js`로 복사해 ID를 채웁니다.
 4. Notion 버튼에 웹훅(`/order/preview` 등, 헤더 `X-Webhook-Secret`)을 연결합니다.
 5. `npx wrangler deploy`로 배포합니다.
