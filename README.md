@@ -189,6 +189,8 @@ kis-notion/
 
 ## 실행 방법
 
+Notion Plus 이상의 유료 플랜이 필요합니다. 버튼의 웹훅 전송은 유료 플랜에서만 쓸 수 있고, 무료 플랜은 차트를 1개까지만 만들 수 있습니다.
+
 1. Cloudflare에서 KV 네임스페이스를 만들고 `wrangler.toml`에 그 id를 넣습니다.
 2. `wrangler secret put`으로 `APP`, `APP_SECRET`, `CANO`, `ACNT_PRDT_CD`, `NOTION_TOKEN`, `WEBHOOK_SECRET`을 등록합니다.
 3. Notion 템플릿을 복제하거나 데이터베이스 7개를 직접 만든 뒤 `src/ids.example.js`를 `src/ids.js`로 복사해 ID를 채웁니다.
