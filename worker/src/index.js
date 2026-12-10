@@ -1,4 +1,4 @@
-import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, annualLine, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
+import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, annualLine, xirrLine, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
 import { SUMMARY_PAGE, DASH_BLOCK, HOLD_DS, PORT_DS, DAILY_DS, CMP_DS, ASSET_DS, MONTH_DS, INVEST_PAGE, NOTIFY_USER } from './ids.js'; // your Notion page/DB/user ids: copy ids.example.js to ids.js
 
 const KIS = 'https://openapi.koreainvestment.com:9443';
@@ -11,7 +11,7 @@ const errMsg = (e, n) => String(e?.message || e).slice(0, n);
 // Korean convention: gain red ▲, loss blue ▼.
 const VERDICT_TEXT = { '정상': '정상 · 목표 비중 범위 안', '리밸런싱 필요': '리밸런싱 필요 · 목표 비중 이탈' }; // display only; the stored 판정 value stays
 export function dashText({ stockEval, purchase, cash, total, verdict, now, perf }) {
-  const al = annualLine(perf), pl = perfLines(perf);
+  const al = annualLine(perf), xl = xirrLine(perf), pl = perfLines(perf);
   const pnl = stockEval - purchase, rate = purchase > 0 ? pnl / purchase : 0;
   const color = pnl > 0 ? 'red' : pnl < 0 ? 'blue' : 'default';
   const arrow = pnl > 0 ? '▲' : pnl < 0 ? '▼' : '–';
@@ -23,7 +23,8 @@ export function dashText({ stockEval, purchase, cash, total, verdict, now, perf 
     seg(`\n투자금액 ${won(purchase)}  ·  예수금 ${won(cash)}  ·  총자산 ${won(total)}`, {}),
     seg('\n\n포트폴리오 상태  ', {}), seg(VERDICT_TEXT[verdict] ?? verdict, { bold: true, color: verdict === '정상' ? 'green' : 'red' }),
     ...(al || pl.length ? [seg('\n', {})] : []),
-    ...(al ? [seg('\n연평균 수익률(CAGR)  ', {}), seg(al.main, { bold: al.color !== 'default', color: al.color }), ...(al.tail ? [seg(al.tail, {})] : [])] : []),
+    ...(al && xl ? [seg('\n연평균 수익률(XIRR)  ', {}), seg(xl.main, { bold: xl.color !== 'default', color: xl.color })] : []),
+    ...(al ? [seg('\n연 운용 수익률(CAGR)  ', {}), seg(al.main, { bold: al.color !== 'default', color: al.color }), ...(al.tail ? [seg(al.tail, {})] : [])] : []),
     ...pl.flatMap(l => [seg('\n' + l.label, {}), seg(l.text, { bold: l.color !== 'default', color: l.color }), ...(l.tail ? [seg(l.tail, {})] : [])]),
     seg(`\n\n${ts} 갱신`, { color: 'gray' }),
   ];
@@ -397,7 +398,9 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
     }
   } catch (e) { warns.push(`자산 기록 실패(${em(e)})`); }
   const firstDate = first ? (first.properties['일자'].date?.start || today).slice(0, 10) : today;
-  try { await env.KIS_CACHE.put('perf', JSON.stringify({ cum: m.cum, firstDate, lastDate: today, ...(pf && { mdd: pf.mdd, mddDate: pf.mddDate, vol: pf.vol, n: pf.n }) })); }
+  let xr = null; // money-weighted annual rate; any failure leaves it null (line omitted)
+  try { xr = await xirrToday(env, { first, firstDate, today, total, flow: pv ? m.flow : null, q, prevDate: pv ? (pv.properties['일자'].date?.start || '').slice(0, 10) : null, warns }); } catch (e) { warns.push(`XIRR 계산 실패(${em(e)})`); }
+  try { await env.KIS_CACHE.put('perf', JSON.stringify({ cum: m.cum, firstDate, lastDate: today, xirr: xr, ...(pf && { mdd: pf.mdd, mddDate: pf.mddDate, vol: pf.vol, n: pf.n }) })); }
   catch (e) { warns.push(`연평균 저장 실패(${em(e)})`); }
   try { // monthly rows: current month always, previous month only while its stored rows are missing or not 확정
     if (!rangeQ || !monthQ) throw new Error('입력 조회 실패');
@@ -415,6 +418,30 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
     }
   } catch (e) { warns.push(`월별 기록 실패(${em(e)})`); }
   return { warns };
+}
+
+// XIRR cash-flow history lives in KV 'flows' = {d0, t0, f: {date: net inflow}} (one get + one put per snapshot, nothing on refresh;
+// the result goes into KV 'perf'). Missing/stale (d0 != first row date) -> rebuilt once from the daily DB, up to FLOW_PAGES x 100 rows.
+const FLOW_PAGES = 10;
+async function xirrToday(env, { first, firstDate, today, total, flow, q, prevDate, warns }) {
+  let h = null;
+  try { h = JSON.parse(await env.KIS_CACHE.get('flows')); } catch {}
+  // h.last = latest day written: a day whose snapshot died before this step leaves h.last behind the previous DB row -> rebuild
+  if (!h || h.d0 !== firstDate || !h.f || typeof h.f !== 'object' || (h.last !== today && h.last !== prevDate)) {
+    h = { d0: firstDate, t0: first ? getNum(first, '총자산') : total, f: {} };
+    if (first) for (let cur, i = 0; ; i++) { // today's own row (rerun) is overwritten below
+      if (i >= FLOW_PAGES) throw new Error(`기록 ${FLOW_PAGES * 100}행 초과`);
+      const r = await q({ sorts: [{ property: '일자', direction: 'ascending' }], ...(cur && { start_cursor: cur }) }, 100);
+      for (const p of r.results) { const d = (p.properties['일자'].date?.start || '').slice(0, 10); if (d > firstDate) h.f[d] = getNum(p, '순유입'); }
+      if (!r.has_more) break;
+      if (!(cur = r.next_cursor)) throw new Error('다음 페이지 없음');
+    }
+  }
+  if (today > firstDate) h.f[today] = flow;
+  h.last = today;
+  const x = flowXirr(h, { date: today, total });
+  try { await env.KIS_CACHE.put('flows', JSON.stringify(h)); } catch (e) { warns.push(`XIRR 기록 저장 실패(${em(e)})`); }
+  return x;
 }
 
 // ---- buy order (two buttons share one preview: 계산가 = limit, 시장가 = market). Callout = the on-screen preview/result box. ----

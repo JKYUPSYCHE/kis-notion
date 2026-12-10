@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, annualLine, perfCols, monthlyRows, perfLines, shiftMonth } from './src/compute.js';
+import { compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, annualLine, xirrLine, xirr, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth } from './src/compute.js';
 import { SUMMARY_PAGE, DASH_BLOCK, HOLD_DS, PORT_DS, DAILY_DS, CMP_DS, ASSET_DS, MONTH_DS, INVEST_PAGE, NOTIFY_USER } from './src/ids.js';
 const R = () => [{ target: 0.5, price: 1000, qty: 10 }, { target: 0.3, price: 500, qty: 10 }, { target: 0.2, price: 200, qty: 0 }];
 // base: eval 10000,5000,0 ; cash 5000 ; total 20000
@@ -145,6 +145,29 @@ al = annualLine(PF(-0.2, '2025-01-01', '2026-01-01')); assert.equal(al.color, 'b
 al = annualLine(PF(-1, '2025-01-01', '2026-01-01')); assert.equal(al.main, '▼ -100.0%'); assert.ok(!/NaN|Infinity/.test(al.main + al.tail)); // total loss: no NaN
 al = annualLine(PF(0, '2025-01-01', '2026-01-01')); assert.equal(al.main, '– 0.0%'); assert.equal(al.color, 'default');
 for (const bad of [null, undefined, {}, PF(NaN, '2025-01-01', '2026-01-01'), PF(-1.5, '2025-01-01', '2026-01-01'), PF(0.1, 'x', '2026-01-01'), PF(0.1, '2026-02-01', '2026-01-01'), PF(0.1, undefined, undefined)]) assert.equal(annualLine(bad), null);
+// XIRR solver
+{
+  const D = (a, b) => (Date.parse(b) - Date.parse(a)) / 86400e3, near = (a, b, e = 1e-9) => assert.ok(Math.abs(a - b) < e, `${a} vs ${b}`);
+  near(xirr([{ t: 0, cf: -100 }, { t: 365, cf: 110 }]), 0.1); // single deposit = plain annual return
+  near(xirr([{ t: 0, cf: -100 }, { t: 730, cf: 121 }]), 0.1); near(xirr([{ t: 0, cf: -100 }, { t: 365, cf: 50 }]), -0.5);
+  // two deposits: -100 at 0, -100 at 1y, +231 at 2y -> r = 0.1 (100*1.21 + 100*1.1 = 231)
+  near(xirr([{ t: 0, cf: -100 }, { t: 365, cf: -100 }, { t: 730, cf: 231 }]), 0.1);
+  { const c = [{ t: 0, cf: -100 }, { t: 365, cf: 30 }, { t: 730, cf: 80 }], r = xirr(c); assert.ok(Number.isFinite(r)); near(c.reduce((x, k) => x + k.cf * (1 + r) ** (-k.t / 365), 0), 0, 1e-9); } // withdrawal flow: NPV = 0
+  assert.equal(xirr([{ t: 0, cf: -100 }, { t: 365, cf: 0 }]), null); // everything lost: no positive flow, no solution
+  for (const bad of [null, [], [{ t: 0, cf: -1 }], [{ t: 0, cf: -1 }, { t: 365, cf: -1 }], [{ t: 0, cf: 1 }, { t: 365, cf: 1 }], [{ t: 0, cf: -1 }, { t: 365, cf: NaN }], [{ t: 0, cf: -1 }, { t: 365, cf: Infinity }],
+    [{ t: 0, cf: -1 }, { t: NaN, cf: 2 }], [{ t: 0, cf: -1 }, { t: -5, cf: 2 }], [{ t: 0, cf: -1 }, { t: 365, cf: 1e300 }], [{ t: 0, cf: 0 }, { t: 365, cf: 0 }]]) assert.equal(xirr(bad), null, JSON.stringify(bad));
+  // flowXirr: history {d0, t0, f} against the independent day count; same inputs -> same result
+  const h = { d0: '2025-01-01', t0: 100, f: { '2025-12-31': 100, '2026-01-01': 0 } }, last = { date: '2026-12-31', total: 231 };
+  const r = flowXirr(h, last); assert.ok(Number.isFinite(r)); near(-100 - 100 * (1 + r) ** -(D('2025-01-01', '2025-12-31') / 365) + 231 * (1 + r) ** -(D('2025-01-01', '2026-12-31') / 365), 0, 1e-6);
+  assert.equal(flowXirr(h, last), r); assert.equal(flowXirr({ ...h, f: { ...h.f, '2025-06-01': null } }, last), null, 'missing flow'); assert.equal(flowXirr({ ...h, f: { ...h.f, '2025-06-01': NaN } }, last), null);
+  assert.equal(flowXirr({ ...h, t0: 0 }, last), null); assert.equal(flowXirr({ ...h, t0: null }, last), null); assert.equal(flowXirr(h, { date: '2025-01-01', total: 5 }), null, 'zero span'); assert.equal(flowXirr(h, { date: '2026-12-31', total: NaN }), null); assert.equal(flowXirr(null, last), null); assert.equal(flowXirr({ d0: 'x', t0: 1, f: {} }, last), null);
+  assert.equal(flowXirr({ d0: '2025-01-01', t0: 100, f: { '2027-05-05': 999 } }, { date: '2026-01-01', total: 110 }) > 0.099, true, 'flows after the last date ignored');
+  // xirrLine
+  const P = (x, f, l) => ({ cum: 0, firstDate: f, lastDate: l, xirr: x });
+  assert.deepEqual(xirrLine(P(0.1, '2026-01-01', '2026-12-31')), { color: 'default', main: '집계 중 (364/365일)', tail: '' }); assert.deepEqual(xirrLine(P(0.1234, '2026-01-01', '2027-01-01')), { color: 'red', main: '▲ +12.3%', tail: '' });
+  assert.equal(xirrLine(P(-0.5, '2025-01-01', '2026-01-01')).main, '▼ -50.0%'); assert.equal(xirrLine(P(0, '2025-01-01', '2026-01-01')).main, '– 0.0%');
+  for (const bad of [null, undefined, NaN, Infinity, 'a']) assert.equal(xirrLine(P(bad, '2025-01-01', '2026-01-01')), null); assert.equal(xirrLine(null), null); assert.equal(xirrLine(P(0.1, 'x', 'y')), null);
+}
 // risk columns: peak / drawdown / max drawdown / volatility
 {
   const Z = { cum: 0, peak: 1, mdd: 0, n: 0, sum: 0, sumsq: 0 }, near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, `${a} vs ${b}`);
@@ -1320,7 +1343,7 @@ console.log("snapshot tests OK");
                 if (isNew && o.failQuery === dsOf[q[1]]) return new Response('{}', { status: 500 });
                 let rs = pages.filter(p => p.ds === dsOf[q[1]] && !p.archived && evalF(p, b.filter));
                 for (const so of (b.sorts || []).slice(0, 1)) rs = rs.sort((x, y) => (x.properties['일자'].date.start < y.properties['일자'].date.start ? -1 : 1) * (so.direction === 'ascending' ? 1 : -1));
-                return J({ results: rs.slice(0, b.page_size || 100), has_more: rs.length > (b.page_size || 100) });
+                const ps = b.page_size || 100, off = +b.start_cursor || 0; return J({ results: rs.slice(off, off + ps), has_more: rs.length > off + ps, next_cursor: String(off + ps) });
               }
               if (url.endsWith('/v1/pages') && m === 'POST' && dsOf[b.parent?.data_source_id]) {
                 const ds = dsOf[b.parent.data_source_id]; tally(0, ds === 'month' ? 'new' : ''); if (ds === 'month' && o.failWrite) return new Response('{}', { status: 500 });
@@ -1351,10 +1374,43 @@ console.log("snapshot tests OK");
             assert.equal(get('2026-12', '월간 TWR').properties['항목'].title[0].text.content, '2026-12 월간 TWR'); assert.equal(get('2026-12', '순납입액').properties['상태'].select.name, '부분'); assert.match(get('2026-12', '순납입액').properties['비고'].rich_text[0].text.content, /진행 중/);
             assert.ok(Number.isFinite(get('2026-12', '월간 TWR').properties['수익률'].number) && get('2026-12', '월간 TWR').properties['금액'].number === null);
             const perf = JSON.parse(r.k.kv.get('perf')); assert.ok(perf.mdd <= 0 && perf.vol === null && perf.n === 1 && perf.firstDate === '2026-10-15');
+            { const fl = JSON.parse(r.k.kv.get('flows')); assert.equal(fl.d0, '2026-10-15'); assert.equal(fl.t0, 10000); assert.equal(fl.f['2026-11-02'], 1000); assert.ok(fl.f['2026-12-02'] !== undefined && !('2026-10-15' in fl.f)); assert.ok('xirr' in perf); assert.ok(perf.xirr === null || Number.isFinite(perf.xirr)); }
             // rerun (15:45): same stored values, confirmed Nov rows are not touched again
             const snapShot = () => JSON.stringify(r.pages.map(p => [p.id, p.properties])), s1 = snapShot(), nPages = r.pages.length, novBefore = JSON.stringify(mr.filter(p => p.properties['월'].date.start === '2026-11-01')), cnt0 = r.k.cnt.n;
-            r.k.kv.delete('lock'); const u2 = await r.run1(Date.UTC(2026, 11, 2, 6, 45)), used2 = u2.used; assert.ok(u2.cron < 50 && used2 < 50); assert.equal(r.pages.length, nPages, 'rerun creates no duplicates'); assert.equal(snapShot(), s1, 'rerun gives identical rows'); console.log(`subrequests: snapshot rerun (15:45, same day, stale rows already archived) = ${used2}`);
+            r.k.kv.delete('lock'); const u2 = await r.run1(Date.UTC(2026, 11, 2, 6, 45)), used2 = u2.used; assert.ok(u2.cron < 50 && used2 < 50); assert.equal(r.pages.length, nPages, 'rerun creates no duplicates'); assert.equal(snapShot(), s1, 'rerun gives identical rows'); assert.equal(JSON.stringify(JSON.parse(r.k.kv.get('perf'))), JSON.stringify(perf), 'rerun: same perf incl. xirr'); console.log(`subrequests: snapshot rerun (15:45, same day, stale rows already archived) = ${used2}`);
             assert.equal(JSON.stringify(r.pages.filter(p => p.ds === 'month' && p.properties['월'].date.start === '2026-11-01')), novBefore); r.restore();
+          }
+          { // XIRR over 150+ daily rows (> one 100-row page): rebuilt from paged history once, satisfies NPV = 0 independently, stable on rerun; failures stay isolated
+            const D0 = Date.UTC(2025, 0, 1), ds = i => new Date(D0 + i * 4 * 86400e3).toISOString().slice(0, 10), mk = () => { const pg = []; for (let i = 0; i < 150; i++) pg.push(dr(ds(i), i === 0 ? 10000 : 10000 + i * 10, i === 50 ? 5000 : 0, 0, 0, false)); return pg; };
+            const r = await snapRunCase(2, true, { pages: mk() }); const fl = JSON.parse(r.k.kv.get('flows')), perf = JSON.parse(r.k.kv.get('perf')); assert.ok(!/XIRR 계산 실패/.test(msg(r)), msg(r));
+            assert.equal(fl.d0, '2025-01-01'); assert.equal(Object.keys(fl.f).length, 150, '149 later rows + today'); assert.equal(fl.f[ds(50)], 5000);
+            const dd = dayRow(r.pages), tot = num(dd, '총자산'), t = d => (Date.parse(d) - D0) / 86400e3;
+            const npv = x => -10000 - 5000 * (1 + x) ** (-t(ds(50)) / 365) - (num(dd, '순유입') || 0) * (1 + x) ** (-t('2026-12-02') / 365) + tot * (1 + x) ** (-t('2026-12-02') / 365);
+            assert.ok(Number.isFinite(perf.xirr), 'xirr ' + perf.xirr); assert.ok(Math.abs(npv(perf.xirr)) < 1e-4, 'npv ' + npv(perf.xirr));
+            const p1 = r.k.kv.get('perf'), nq = r.k.cnt.n; r.k.kv.delete('lock'); await r.run1(Date.UTC(2026, 11, 2, 6, 45)); assert.equal(r.k.kv.get('perf'), p1, 'same-day rerun: same xirr');
+            r.k.kv.delete('flows'); r.k.kv.delete('lock'); await r.run1(Date.UTC(2026, 11, 2, 6, 50)); assert.equal(r.k.kv.get('perf'), p1, 'backfill from DB gives the same xirr as the stored history'); r.restore();
+          }
+          { // snapshot died after the daily upsert (a day missing from flows): the next snapshot rebuilds from the DB, never a silent gap
+            const D0 = Date.UTC(2025, 0, 1), ds = i => new Date(D0 + i * 4 * 86400e3).toISOString().slice(0, 10), pg = []; for (let i = 0; i < 150; i++) pg.push(dr(ds(i), i === 0 ? 10000 : 10000 + i * 10, i === 149 ? 3000 : 0, 0, 0, false));
+            const r = await snapRunCase(2, true, { pages: pg }), h = JSON.parse(r.k.kv.get('flows')), good = r.k.kv.get('perf'); assert.equal(h.last, '2026-12-02'); assert.equal(h.f[ds(149)], 3000); // prev DB row = ds(149)
+            const gap = { ...h, last: ds(148), f: { ...h.f } }; delete gap.f[ds(149)]; delete gap.f['2026-12-02']; r.k.kv.set('flows', JSON.stringify(gap)); // = state if the ds(149) snapshot never reached xirrToday
+            const stale = flowXirr({ ...gap, f: { ...gap.f, '2026-12-02': h.f['2026-12-02'] } }, { date: '2026-12-02', total: num(dayRow(r.pages), '총자산') }); assert.notEqual(stale, JSON.parse(good).xirr, 'a gapped history would differ (test is sensitive)');
+            r.k.kv.delete('lock'); await r.run1(Date.UTC(2026, 11, 2, 6, 45)); assert.equal(r.k.kv.get('perf'), good, 'rebuilt: same xirr as the full history'); assert.equal(JSON.parse(r.k.kv.get('flows')).f[ds(149)], 3000); r.restore();
+          }
+          { // backfill at the cap (1000 rows incl. today = 999 earlier) fits one invocation
+            const pg = []; for (let i = 0; i < 999; i++) pg.push(dr(new Date(Date.UTC(2023, 0, 1) + i * 86400e3).toISOString().slice(0, 10), 10000 + i, 0, 0, 0, false));
+            const r = await snapRunCase(2, true, { pages: pg }); console.log(`subrequests: snapshot with 1000-row (cap) XIRR backfill = ${r.used}`); assert.ok(r.used < 50, 'backfill budget ' + r.used); assert.ok(!/XIRR/.test(msg(r)), msg(r)); assert.ok(Number.isFinite(JSON.parse(r.k.kv.get('perf')).xirr)); r.restore();
+          }
+          { // KV put fails / DB too long / null flow: snapshot still writes the row; xirr null only when it cannot be computed
+            for (const how of ['put', 'long', 'nullflow']) {
+              const pg = how === 'long' ? (() => { const a = []; for (let i = 0; i < 1100; i++) a.push(dr(new Date(Date.UTC(2020, 0, 1) + i * 86400e3).toISOString().slice(0, 10), 10000, 0, 0, 0, false)); return a; })()
+                : how === 'put' ? (() => { const a = []; for (let i = 0; i < 150; i++) a.push(dr(new Date(Date.UTC(2025, 0, 1) + i * 4 * 86400e3).toISOString().slice(0, 10), 10000 + i * 10, 0, 0, 0, false)); return a; })()
+                : (() => { const a = seed(); a[2].properties['순유입'] = { number: null }; return a; })();
+              const r = await snapRunCase(2, true, { pages: pg }); let want = null;
+              if (how === 'put') { want = JSON.parse(r.k.kv.get('perf')).xirr; assert.ok(Number.isFinite(want)); r.k.kv.delete('lock'); const p0 = r.k.env.KIS_CACHE.put; r.k.env.KIS_CACHE.put = async (k, v, o) => { if (k === 'flows') throw new Error('kv down'); return p0(k, v, o); }; r.k.kv.delete('flows'); await r.run1(Date.UTC(2026, 11, 2, 6, 45)); }
+              assert.ok(dayRow(r.pages), how); const perf = JSON.parse(r.k.kv.get('perf')); assert.equal(perf.xirr, want, how); assert.ok(Number.isFinite(perf.cum), how);
+              assert.match(msg(r), how === 'long' ? /XIRR 계산 실패\(기록 1000행 초과/ : how === 'put' ? /XIRR 기록 저장 실패\(kv down/ : /^(?!.*XIRR)/s); r.restore();
+            }
           }
           { // no old columns on the previous row vs. columns present: a rerun after a day with stored columns accumulates observations
             const pg = seed(); Object.assign(pg[4].properties, { '고점 지수': { number: 1.2 }, '최대 낙폭': { number: -0.05 }, '관측수': { number: 19 }, '수익률 합': { number: 0.19 }, '수익률 제곱합': { number: 0.0019 } });
@@ -1394,11 +1450,18 @@ console.log("snapshot tests OK");
             await r.at(T + 9000, async () => { const pend = []; await w.scheduled({ scheduledTime: SNAP + 15 * 60e3 }, r.k.env, { waitUntil: p => pend.push(p) }); await Promise.all(pend); });
             assert.match(msg(r), /스냅샷 예약 실패: do down/); g.get = get0; r.restore();
           }
+          { // XIRR over a year: both lines, XIRR on top with no tail; unusable xirr drops only its line
+            const { dashText } = await import('./src/index.js'), S = segs => segs.map(x => x.text.content).join(''), tx = p => dashText({ stockEval: 1, purchase: 1, cash: 1, total: 2, verdict: '정상', now: new Date(), perf: p });
+            const base = { cum: 0.1, firstDate: '2025-01-01', lastDate: '2026-01-01' }, t = tx({ ...base, xirr: 0.0734 });
+            assert.match(S(t), /\n\n연평균 수익률\(XIRR\)  ▲ \+7\.3%\n연 운용 수익률\(CAGR\)  ▲ \+10\.0% · 누적 \+10\.0% \(기록 365일\)\n\n/); assert.equal(t.find(x => x.text.content === '▲ +7.3%').annotations.color, 'red');
+            assert.equal(tx({ ...base, xirr: -0.05 }).find(x => x.text.content === '▼ -5.0%').annotations.color, 'blue');
+            for (const bad of [null, NaN, Infinity, undefined, 'x']) { const u = S(tx({ ...base, xirr: bad })); assert.ok(!/XIRR|NaN|Infinity|undefined/.test(u) && /연 운용 수익률\(CAGR\)  ▲ \+10\.0%/.test(u), String(bad)); }
+          }
           { // overview callout carries the two new lines after 연평균
             const { dashText } = await import('./src/index.js'), tx = p => dashText({ stockEval: 1, purchase: 1, cash: 1, total: 2, verdict: '정상', now: new Date(), perf: p }), S = segs => segs.map(x => x.text.content).join('');
             const t = tx({ cum: 0.1, firstDate: '2026-01-01', lastDate: '2026-05-01', mdd: -0.032, mddDate: '2026-03-05', vol: 0.123, n: 30 });
-            assert.match(S(t), /^평가금액 [^\n]*\n투자금액 [^\n]*\n\n포트폴리오 상태  정상 · 목표 비중 범위 안\n\n연평균 수익률\(CAGR\)  [^\n]*\n최대 낙폭\(MDD\)  -3\.2% \(2026\.3\.5\)\n연 변동성\(Vol\)  12\.3%\n\n\d+\/\d+ \d\d:\d\d 갱신$/); assert.equal(t.find(x => x.text.content === '-3.2%').annotations.color, 'blue'); assert.equal(t.at(-1).annotations.color, 'gray');
-            assert.match(S(tx({ cum: 0.1, firstDate: '2026-01-01', lastDate: '2026-05-01' })), /\n\n연평균 수익률\(CAGR\)  [^\n]*\n\n[^\n]* 갱신$/); assert.match(S(tx({ cum: 0.1, firstDate: '2026-01-01', lastDate: '2026-05-01', mdd: 0, vol: null, n: 5 })), /\n최대 낙폭\(MDD\)  0\.0%\n연 변동성\(Vol\)  집계 중 \(5\/20거래일\)\n\n/);
+            assert.match(S(t), /^평가금액 [^\n]*\n투자금액 [^\n]*\n\n포트폴리오 상태  정상 · 목표 비중 범위 안\n\n연평균 수익률\(XIRR\)  집계 중 \(120\/365일\)\n연 운용 수익률\(CAGR\)  집계 중 \(120\/365일\)\n최대 낙폭\(MDD\)  -3\.2% \(2026\.3\.5\)\n연 변동성\(Vol\)  12\.3%\n\n\d+\/\d+ \d\d:\d\d 갱신$/); assert.equal(t.find(x => x.text.content === '-3.2%').annotations.color, 'blue'); assert.equal(t.at(-1).annotations.color, 'gray');
+            assert.match(S(tx({ cum: 0.1, firstDate: '2026-01-01', lastDate: '2026-05-01' })), /\n\n연평균 수익률\(XIRR\)  [^\n]*\n연 운용 수익률\(CAGR\)  [^\n]*\n\n[^\n]* 갱신$/); assert.match(S(tx({ cum: 0.1, firstDate: '2026-01-01', lastDate: '2026-05-01', mdd: 0, vol: null, n: 5 })), /\n최대 낙폭\(MDD\)  0\.0%\n연 변동성\(Vol\)  집계 중 \(5\/20거래일\)\n\n/);
             assert.match(S(tx(null)), /\n\n포트폴리오 상태  정상 · 목표 비중 범위 안\n\n[^\n]* 갱신$/, 'no perf: no empty block'); assert.ok(!/NaN|undefined/.test(S(tx({ mdd: NaN, vol: Infinity, n: 'x' }))));
             const S2 = v => S(dashText({ stockEval: 1, purchase: 1, cash: 1, total: 2, verdict: v, now: new Date(), perf: null }));
             assert.match(S2('리밸런싱 필요'), /포트폴리오 상태  리밸런싱 필요 · 목표 비중 이탈\n/); assert.match(S2('오류'), /포트폴리오 상태  오류\n/);

@@ -94,19 +94,55 @@ export function isMonthEnd(today, rows) {
   return inMonth.some(r => r.bass_dt >= last) ? true : null;
 }
 
-// Annualized return line for the dashboard. perf = {cum, firstDate, lastDate} (YYYY-MM-DD, cum = TWR cumulative).
-// null = omit the line (missing/invalid perf). <365 days: no number. annual = (1+cum)^(365/days) - 1, first row day = day 0.
+// Annualized return lines for the dashboard. perf = {cum, firstDate, lastDate, xirr?} (YYYY-MM-DD, cum = TWR cumulative, xirr = annual money-weighted rate).
+// null = omit the line (missing/invalid perf). <365 days: no number. CAGR = (1+cum)^(365/days) - 1, first row day = day 0.
+const perfDays = perf => {
+  const t0 = Date.parse(perf?.firstDate), t1 = Date.parse(perf?.lastDate);
+  return Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0 ? Math.round((t1 - t0) / 86400e3) : null;
+};
+const pctOf = x => Math.round(x * 1000) / 10, sgn = v => (v > 0 ? '+' : v < 0 ? '-' : ''); // 1 decimal, in %
+const rateMain = a => ({ color: a > 0 ? 'red' : a < 0 ? 'blue' : 'default', main: `${a > 0 ? '▲' : a < 0 ? '▼' : '–'} ${sgn(a)}${Math.abs(a).toFixed(1)}%` });
 export function annualLine(perf) {
   if (!perf || !Number.isFinite(perf.cum) || perf.cum < -1) return null;
-  const t0 = Date.parse(perf.firstDate), t1 = Date.parse(perf.lastDate);
-  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 < t0) return null;
-  const days = Math.round((t1 - t0) / 86400e3);
+  const days = perfDays(perf);
+  if (days == null) return null;
   if (days < 365) return { color: 'default', main: `집계 중 (${days}/365일)`, tail: '' };
-  const pct = x => Math.round(x * 1000) / 10; // 1 decimal, in %
-  const a = pct((1 + perf.cum) ** (365 / days) - 1), c = pct(perf.cum), sg = v => (v > 0 ? '+' : v < 0 ? '-' : '');
+  const a = pctOf((1 + perf.cum) ** (365 / days) - 1), c = pctOf(perf.cum);
   if (!Number.isFinite(a) || !Number.isFinite(c)) return null;
-  return { color: a > 0 ? 'red' : a < 0 ? 'blue' : 'default', main: `${a > 0 ? '▲' : a < 0 ? '▼' : '–'} ${sg(a)}${Math.abs(a).toFixed(1)}%`,
-    tail: ` · 누적 ${sg(c)}${Math.abs(c).toFixed(1)}% (기록 ${days}일)` };
+  return { ...rateMain(a), tail: ` · 누적 ${sgn(c)}${Math.abs(c).toFixed(1)}% (기록 ${days}일)` };
+}
+// Money-weighted line from perf.xirr (a rate, e.g. 0.12). Missing/non-finite xirr = null (line omitted), never NaN.
+export function xirrLine(perf) {
+  const days = perfDays(perf);
+  if (days == null) return null;
+  if (days < 365) return { color: 'default', main: `집계 중 (${days}/365일)`, tail: '' };
+  const a = typeof perf.xirr === 'number' ? pctOf(perf.xirr) : NaN; // null would pass as 0
+  return Number.isFinite(a) ? { ...rateMain(a), tail: '' } : null;
+}
+
+// XIRR: annual rate r with sum cf_i / (1+r)^(t_i/365) = 0. cfs = [{t: days from day 0, cf}]. null when there is no sign change,
+// a value is not finite, or no root lies in (-99.99%, +100000%). Bisection (many roots are possible with withdrawals: returns one in the bracket).
+export function xirr(cfs) {
+  if (!Array.isArray(cfs) || cfs.length < 2 || !cfs.every(c => c && Number.isFinite(c.t) && c.t >= 0 && Number.isFinite(c.cf))) return null;
+  const g = r => cfs.reduce((a, c) => a + c.cf * (1 + r) ** (-c.t / 365), 0);
+  let lo = -0.9999, hi = 1000, glo = g(lo), ghi = g(hi);
+  if (!cfs.some(c => c.cf < 0) || !cfs.some(c => c.cf > 0) || !Number.isFinite(glo) || !Number.isFinite(ghi) || (glo > 0) === (ghi > 0)) return null;
+  for (let i = 0; i < 300 && hi - lo > 1e-12; i++) { // 300 = safety cap
+    const mid = (lo + hi) / 2, gm = g(mid);
+    if (!Number.isFinite(gm)) return null;
+    if ((gm > 0) === (glo > 0)) lo = mid; else hi = mid;
+  }
+  const r = (lo + hi) / 2;
+  return Number.isFinite(r) ? r : null;
+}
+// h = {d0, t0, f: {date: flow|null}} (day-0 date, its 총자산, net inflow per later day); last = {date, total}. Any missing flow -> null.
+export function flowXirr(h, last) {
+  const t = d => (Date.parse(d) - Date.parse(h?.d0)) / 86400e3;
+  if (!h || !fin(h.t0) || !(h.t0 > 0) || !fin(last?.total) || !h.f || !(t(last.date) > 0)) return null;
+  const cfs = [{ t: 0, cf: -h.t0 }];
+  for (const [d, v] of Object.entries(h.f)) { if (d <= h.d0 || d > last.date) continue; if (!fin(v)) return null; if (v) cfs.push({ t: t(d), cf: -v }); }
+  cfs.push({ t: t(last.date), cf: last.total });
+  return xirr(cfs);
 }
 
 const fin = v => typeof v === 'number' && Number.isFinite(v); // a real finite number (null/undefined/NaN/strings are not)
