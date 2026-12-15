@@ -14,9 +14,8 @@ id = "SET_BY_NPM_RUN_SETUP"
 # scheduled() tells the two crons apart by the minute (1 mod 5 = extra accounts), so keep the second one on minutes 1,6,...,56. (Workers Free allows 5 cron triggers per account.)
 crons = ["*/5 0-6 * * MON-FRI", "1,6,11,16,21,26,31,36,41,46,51,56 0-6 * * MON-FRI"]
 
-# Extra view-only accounts (연금저축, IRP) are NOT configured here (account numbers and keys are secrets). One secret, a JSON array; fields and rules: README > 설정:
-#   wrangler secret put ACCOUNTS
-#   [{"name":"연금저축","type":"pension","app":"<appkey>","secret":"<appsecret>","cano":"<8 digits>","prdt":"22"},{"name":"IRP","type":"irp","app":"<appkey>","secret":"<appsecret>","cano":"<8 digits>","prdt":"29"}]
+# Accounts are NOT configured here (account numbers and keys are secrets). Fill in account.csv (project root, see account.example.csv); `npm run setup` / `npm run account` upload it:
+#   ACCOUNTS = JSON list of the extra accounts [{name,type,cano,prdt}], ACCT_<cano><prdt> = {"app","secret"} per extra account, and the ISA as before (APP, APP_SECRET, CANO, ACNT_PRDT_CD, ISA_NAME)
 
 # Durable Object: serializes order execute (SQLite-backed, Workers Free ok)
 [[durable_objects.bindings]]

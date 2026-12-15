@@ -373,14 +373,14 @@ export function matchOrderRows(o, rows, taken = new Set()) {
     && (!o.hms || !r.ord_tmd || String(r.ord_tmd) >= o.hms));
 }
 
-// ---- extra view-only accounts (phase 1 multi-account) ----
+// ---- extra view-only accounts (ACCOUNTS secret = the list, one ACCT_<cano><prdt> secret per account = its keys) ----
 export const ACCT_TYPES = { pension: '연금저축', irp: 'IRP' }; // balance API per type: pension = TTTC8434R (same as the ISA), irp = TTTC2208R (mapIrp)
 export const MAX_ACCTS = 3;
 export const ACCT_STALE_MS = 10 * 60e3; // a last-good balance older than this (inside the cron window) counts as stale
 export const ORDER_MAX_AGE_MS = 60 * 60e3; // previews refuse when an extra account's last-good balance is older than this
 // KST weekday 09:10-16:00: while the 5-minute crons run (09:00-15:55). Outside it age alone is not "stale" (nothing refreshes then); a failed fetch always is.
 export const cronWindow = now => weekdayWin(now, 550, 960);
-// ACCOUNTS secret (JSON array) -> {accts, error?}. Any problem = every extra account ignored + ONE error line that names the entry and the reason, never a value.
+// ACCOUNTS secret (JSON array of {name, type, cano, prdt}; each account's app key and secret live in its own secret ACCT_<cano><prdt>, see parseAcctKey) -> {accts, error?}. Any problem = every extra account ignored + ONE error line that names the entry and the reason, never a value.
 // isa = {name, cano, prdt}: the ISA's own identity (names and account numbers must not repeat). Account identity = cano + prdt (one customer's accounts share the 8-digit cano).
 const CTRL = /[\u0000-\u001f\u007f-\u009f]/, RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 export function parseAccounts(raw, isa = {}) {
@@ -394,7 +394,7 @@ export function parseAccounts(raw, isa = {}) {
   for (const [i, e] of a.entries()) {
     const nm = typeof e?.name === 'string' ? e.name.trim() : '', tag = `#${i + 1}${nm && nm.length <= 20 && !CTRL.test(nm) ? ` ${nm}` : ''}`; // names are trimmed; shown in errors only when plain
     if (!e || typeof e !== 'object' || Array.isArray(e)) return fail(`${tag}: 객체가 아님`);
-    for (const f of ['name', 'type', 'app', 'secret', 'cano', 'prdt']) if (typeof e[f] !== 'string' || !e[f].trim()) return fail(`${tag}: ${f} 없음 (문자열)`);
+    for (const f of ['name', 'type', 'cano', 'prdt']) if (typeof e[f] !== 'string' || !e[f].trim()) return fail(`${tag}: ${f} 없음 (문자열)`);
     if (!ACCT_TYPES[e.type]) return fail(`${tag}: type 알 수 없음 (${Object.keys(ACCT_TYPES).join('|')})`);
     if (nm.length > 20) return fail(`${tag}: name 20자 초과`);
     if (CTRL.test(nm) || RESERVED.has(nm)) return fail(`${tag}: name 사용 불가 (제어문자 또는 예약어)`);
@@ -404,10 +404,20 @@ export function parseAccounts(raw, isa = {}) {
     const id = `${e.cano}-${e.prdt}`;
     if (ids.has(id)) return fail(`${tag}: 계좌 중복 (${ids.get(id)}와 같은 cano+prdt)`);
     names.add(low(nm)); ids.set(id, nm);
-    accts.push({ name: nm, type: e.type, label: ACCT_TYPES[e.type], APP: e.app, APP_SECRET: e.secret, CANO: e.cano, ACNT_PRDT_CD: e.prdt });
+    accts.push({ name: nm, type: e.type, label: ACCT_TYPES[e.type], cano: e.cano, prdt: e.prdt });
   }
   return { accts };
 }
+export const acctKeyName = a => `ACCT_${a.cano}${a.prdt}`; // the Worker secret holding {"app","secret"} of one account
+// Worker secret ACCT_<cano><prdt> (JSON {"app","secret"}) -> {app, secret} or {err}. The error never quotes the value.
+export function parseAcctKey(raw) {
+  if (raw == null || String(raw).trim() === '') return { err: '앱 키 미등록' };
+  let k; try { k = JSON.parse(raw); } catch { return { err: '앱 키 형식 오류' }; }
+  const ok = v => typeof v === 'string' && /^[!-~]+$/.test(v);
+  return k && ok(k.app) && ok(k.secret) ? { app: k.app, secret: k.secret } : { err: '앱 키 형식 오류' };
+}
+// KST weekday minutes right before a snapshot (15:30 / 15:45, see snapRun): the only extras-cron runs that fetch the pension accounts' realized P/L (the snapshot uses the one fetched with the balance it reads)
+export const realizedRun = now => weekdayWin(now, 925, 930) || weekdayWin(now, 940, 945);
 // Stored record of one account {ok: {at, cash, purchase, holdings}|null, err: {at, msg}|null} -> {have, at, failed, stale}.
 // failed = the latest attempt failed (the balance is then the last good one); stale = failed, or old while the crons should be refreshing it.
 export function acctState(rec, now) {

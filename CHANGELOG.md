@@ -3,11 +3,12 @@
 ## v1.2.0 (2026-12-15)
 
 ### 추가
-- 연금저축·IRP 잔고 조회 (조회 전용, `ACCOUNTS` 시크릿으로 설정)
+- 연금저축·IRP 잔고 조회 (조회 전용). 계좌는 `account.csv` 한 파일로 관리하고 `npm run account`로 반영
+- 연금저축 실현손익(TTTC8708R)을 순유입에서 제외 (실제 계좌로는 미확인)
 - 전체 계좌 합산 비중으로 판정, ISA만으로 못 맞추는 차이는 미리보기에 계좌별로 안내
 - 포트폴리오 DB `포함 종목코드`, 보유 종목 DB `계좌` 열
 - Overview에 계좌별 총자산·예수금 줄
-- 설치 스크립트 `npm run setup`: KV 준비, Notion ID 자동 찾기, 시크릿 등록, 배포
+- 설치 스크립트: 프로젝트 폴더에서 `npm run setup` 한 줄로 로그인, `account.csv` 만들기, KV 준비, Notion ID 찾기, 배포, 시크릿 등록까지 진행. 끝에 버튼 5개의 URL과 `X-Webhook-Secret` 값 출력
 
 ### 변경
 - 배포는 `npm run deploy`로 (KV id는 git에서 제외된 `wrangler.local.toml`에 저장)

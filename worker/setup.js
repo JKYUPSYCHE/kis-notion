@@ -8,16 +8,14 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { parseAccounts } from './src/compute.js';
+import { Stop, clean, writeAtomic, getAccounts, planSync, finishSync, parseSecretList, makeAsk, makeYes, makeScrub, makeFail, makeDel, ACCT_MSG, CSV_NAME } from './accounts.js';
 import { ROUTES, ORDER_CARD } from './src/routes.js';
 
-export class Stop extends Error {}
+export { Stop, writeAtomic };
 const NOTION = 'https://api.notion.com/v1';
-const LOCAL = 'wrangler.local.toml'; // generated copy of wrangler.toml with this account's KV id; git-ignored, used by every wrangler call and by `npm run deploy`
-const WRANGLER = ['--yes', 'wrangler@4']; // npx arguments: the one place that pins wrangler's major version (package.json's deploy script says the same)
-const clean = (s, n = 40) => String(s ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, n); // text from the API shown in messages: no control characters
-const ACCT_MSG = '이 로그인에 Cloudflare 계정이 여러 개라 wrangler가 고르지 못합니다. 해결: 쓸 계정의 id를 환경변수 CLOUDFLARE_ACCOUNT_ID로 지정하고 다시 실행하세요 (id는 `npx wrangler whoami` 표에 있음. bash: CLOUDFLARE_ACCOUNT_ID=<id> npm run setup, PowerShell: $env:CLOUDFLARE_ACCOUNT_ID="<id>"; npm run setup).';
-const PASTE_MSG = '여러 줄이 한 번에 입력됐습니다. 줄이 다음 질문의 답으로 밀려 들어가지 않도록 중단합니다. 해결: ACCOUNTS 같은 JSON은 한 줄로 붙여넣고 npm run setup을 다시 실행하세요.';
+export const LOCAL = 'wrangler.local.toml'; // generated copy of wrangler.toml with this account's KV id; git-ignored, used by every wrangler call and by `npm run deploy`
+export const WRANGLER = ['--yes', 'wrangler@4']; // npx arguments: the one place that pins wrangler's major version (package.json's deploy script says the same)
+const PASTE_MSG = '여러 줄이 한 번에 입력돼 중단했습니다.\n해결: 한 줄씩 입력하고 npm run setup을 다시 실행하세요.';
 
 // ---------- wrangler.toml ----------
 const eol = l => l.replace(/\r?\n$/, '');
@@ -50,11 +48,6 @@ export function parseKvList(out) {
 }
 
 // ---------- files ----------
-export function writeAtomic(file, text) { // temp file in the same folder + rename: an interrupt leaves the old file or the new one, never half of one
-  const tmp = `${file}.${process.pid}.tmp`;
-  try { fs.writeFileSync(tmp, text); fs.renameSync(tmp, file); }
-  catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
-}
 const readOr = f => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 
 // ---------- ids.js ----------
@@ -196,20 +189,20 @@ function killTree(c) { // the child and everything it started (wrangler must not
   try { if (process.platform === 'win32') spawn('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch {} }
 }
 export const killAll = () => kids.forEach(killTree);
-// run(cmd, args, {input, timeout, cwd}) -> {code, out, err}. input goes to stdin (never argv). On Windows npx/npm are .cmd files and need a shell: args must be SAFE, so nothing typed can reach it.
-export function run(cmd, args, { input, timeout = 180e3, cwd } = {}) {
+// run(cmd, args, {input, timeout, cwd, inherit}) -> {code, out, err}. input goes to stdin (never argv). inherit = the child uses this terminal (login, a name prompt): nothing is captured, out/err are ''. On Windows npx/npm are .cmd files and need a shell: args must be SAFE, so nothing typed can reach it.
+export function run(cmd, args, { input, timeout = 180e3, cwd, inherit = false } = {}) {
   return new Promise((resolve, reject) => {
     const sh = process.platform === 'win32' && (cmd === 'npx' || cmd === 'npm');
     if (sh && !args.every(a => SAFE.test(a))) return reject(new Stop(`내부 오류: 안전하지 않은 명령 인자 (${args.filter(a => !SAFE.test(a)).map(clean).join(' ')})`));
-    const c = sh ? spawn(`${cmd} ${args.join(' ')}`, { shell: true, cwd, windowsHide: true }) : spawn(cmd, args, { cwd, windowsHide: true, detached: process.platform !== 'win32' }); // detached on POSIX = own process group, killed as a whole
+    const stdio = inherit ? 'inherit' : 'pipe', c = sh ? spawn(`${cmd} ${args.join(' ')}`, { shell: true, cwd, windowsHide: true, stdio }) : spawn(cmd, args, { cwd, windowsHide: true, stdio, detached: process.platform !== 'win32' && !inherit }); // shortcut: an inherit child on POSIX is not its own process group, so a timeout kill reaches only npx, not wrangler under it; upgrade if a stuck login is ever seen // detached on POSIX = own process group, killed as a whole (not with a terminal: a background group cannot read it)
     kids.add(c); let out = '', err = '', done = false;
     const cap = (s, d) => (s + d).slice(-200000);
     const timer = setTimeout(() => { killTree(c); fin(() => reject(new Stop(`${cmd} ${args.slice(0, 4).join(' ')} 가 ${timeout / 1000}초 안에 끝나지 않아 중단했습니다. 해결: 네트워크와 로그인 상태를 확인하고 다시 실행하세요.`))); }, timeout);
     const fin = f => { if (done) return; done = true; clearTimeout(timer); kids.delete(c); f(); };
-    c.stdout.on('data', d => out = cap(out, d)); c.stderr.on('data', d => err = cap(err, d));
+    c.stdout?.on('data', d => out = cap(out, d)); c.stderr?.on('data', d => err = cap(err, d));
     c.on('error', e => fin(() => reject(new Stop(`${cmd} 실행 실패: ${e.code || e.message}. 해결: Node 18+와 npm이 설치돼 있는지 확인하세요.`))));
     c.on('close', code => fin(() => resolve({ code, out, err })));
-    c.stdin.on('error', () => {}); c.stdin.end(input ?? '');
+    if (c.stdin) { c.stdin.on('error', () => {}); c.stdin.end(input ?? ''); }
   });
 }
 
@@ -232,71 +225,71 @@ export function createIo(onSigint, { input = process.stdin, output = process.std
       const v = await new Promise(res => { const done = x => { muted = false; if (hidden && input.isTTY) output.write(x ? `  (입력됨: ${x.length}자)\n` : '\n'); res(x); }; lines.length ? done(lines.shift()) : closed ? done(null) : waiters.push(done); });
       stray(); return v; // lines pasted together with this answer are already queued here
     },
+    hold: async fn => { rl.pause(); try { return await fn(); } finally { rl.resume(); } }, // a child that shares the terminal reads the keyboard, not this prompt
     close: () => { process.off('SIGINT', h); rl.close(); },
   };
 }
 
 // ---------- the flow ----------
-const SECRETS = [ // name, prompt, check (returns an error text or null)
-  { name: 'APP', q: 'KIS 앱키 (APP)' },
-  { name: 'APP_SECRET', q: 'KIS 앱시크릿 (APP_SECRET)' },
-  { name: 'CANO', q: 'ISA 종합계좌번호 8자리 (CANO)', check: v => (/^\d{8}$/.test(v) ? null : '숫자 8자리여야 함') },
-  { name: 'ACNT_PRDT_CD', q: '계좌상품코드 2자리 (ACNT_PRDT_CD)', check: v => (/^\d{2}$/.test(v) ? null : '숫자 2자리여야 함') },
-  { name: 'NOTION_TOKEN', q: 'Notion 토큰 (NOTION_TOKEN)' },
-  { name: 'WEBHOOK_SECRET', q: 'WEBHOOK_SECRET: 직접 입력하거나 Enter로 무작위 생성' },
-  { name: 'ISA_NAME', q: 'ISA 표시 이름 ISA_NAME (건너뛰려면 Enter, 기본 ISA)', optional: true },
-  { name: 'ACCOUNTS', q: '추가 계좌 ACCOUNTS (JSON 한 줄, 건너뛰려면 Enter)', optional: true },
-];
-const DONE_HELP = 'npm run setup을 다시 실행하면 끝난 단계는 건너뛰고 이어집니다.';
+// The ISA (APP, APP_SECRET, CANO, ACNT_PRDT_CD, ISA_NAME) and the extra accounts (ACCOUNTS, ACCT_<cano><prdt>) come from account.csv (accounts.js); only the Notion page and token are asked.
+const DONE_HELP = 'npm run setup을 다시 실행하면 끝난 단계는 건너뜁니다.';
+const SUB_RE = /register a workers\.dev subdomain/i, SUB_LINK = /https:\/\/dash\.cloudflare\.com\/[0-9a-f]{32}\/workers\/onboarding/;
+const BUTTONS = [['지금 갱신', ROUTES.refresh], ['주문 미리보기', ROUTES.preview], ['리밸런싱 미리보기', ROUTES.rebal], ['계산가 주문', ROUTES.execute], ['시장가 주문', ROUTES.market]];
 
-export async function setup({ dir, io, run: runIn = run, fetch: fetchImpl = fetch, applied = [], timeoutMs = 15000, env = process.env }) {
-  const { say } = io, P = f => path.join(dir, f);
-  const asked = async (q, o) => { const v = await io.ask(q, o); if (v == null) throw new Stop('입력이 끝났습니다 (Ctrl-D 또는 파이프 종료).'); return v.trim(); };
-  const yes = async (q, def = false) => { const v = (await asked(`${q} [${def ? 'Y/n' : 'y/N'}] `)).toLowerCase(); return v === '' ? def : /^(y|yes|예|네|ㅇ)$/.test(v); };
+export async function setup({ dir, io, run: runIn = run, fetch: fetchImpl = fetch, applied = [], timeoutMs = 15000, env = process.env, csvFile = path.join(dir, '..', CSV_NAME), fsio, tty = !!(process.stdin.isTTY && process.stdout.isTTY), open }) {
+  const { say } = io, P = f => path.join(dir, f), hold = fn => (io.hold ? io.hold(fn) : fn()); // hold: pauses our prompt while a child shares the terminal
+  const asked = makeAsk(io), yes = makeYes(asked);
+  const L = await getAccounts({ file: csvFile, ask: asked, say, tty, open }); // first: a missing or wrong account.csv stops (or is fixed with the user) here, before wrangler, Notion or anything else is touched
   const known = []; // secret values typed or generated this run: scrubbed from anything printed (values under 6 characters like "01" are not secrets and would garble messages)
-  const scrub = s => known.filter(v => v.length >= 6).reduce((t, v) => t.split(v).join('***'), String(s));
+  const scrub = makeScrub(known);
   const wr = (args, o) => runIn('npx', [...WRANGLER, ...args], { cwd: dir, ...o });
-  const fail = (what, r) => { const raw = scrub((r.err || r.out).trim().split('\n').slice(-3).join(' ')); return /more than one account|CLOUDFLARE_ACCOUNT_ID/i.test(raw) ? new Stop(ACCT_MSG) : new Stop(`${what} 실패 (종료 코드 ${r.code}): ${clean(raw, 300) || '출력 없음'}`); }; // scrub first, cut after: a secret must not straddle the cut
+  const fail = makeFail(scrub);
 
   // 1. login
-  const who = await wr(['whoami']), whoText = who.out + who.err;
-  if (who.code !== 0 || /not authenticated|not logged in|You are not/i.test(whoText)) throw new Stop('wrangler에 로그인되어 있지 않습니다. 해결: `npx wrangler login`을 실행해 로그인한 뒤 `npm run setup`을 다시 실행하세요.');
-  if (new Set(whoText.match(/\b[0-9a-f]{32}\b/g) || []).size > 1 && !env.CLOUDFLARE_ACCOUNT_ID) throw new Stop(ACCT_MSG);
-  say('1/7 wrangler 로그인 확인');
+  const check = async () => { const w = await wr(['whoami']), text = w.out + w.err; return { text, out: w.code !== 0 || /not authenticated|not logged in|You are not/i.test(text) }; };
+  let who = await check();
+  if (who.out) {
+    if (!tty) throw new Stop('wrangler에 로그인되어 있지 않습니다.\n해결: `npx wrangler login` 후 npm run setup을 다시 실행하세요.');
+    say('Cloudflare 로그인이 필요합니다. 열리는 브라우저에서 허용하세요.');
+    await hold(() => wr(['login'], { inherit: true, timeout: 300e3 }));
+    who = await check();
+    if (who.out) throw new Stop('로그인하지 못했습니다.\n해결: `npx wrangler login`을 직접 실행한 뒤 npm run setup을 다시 실행하세요.');
+  }
+  if (new Set(who.text.match(/\b[0-9a-f]{32}\b/g) || []).size > 1 && !env.CLOUDFLARE_ACCOUNT_ID) throw new Stop(ACCT_MSG);
+  say('1/7 로그인 확인');
 
   // 2. KV: keep the id only if this account owns it
   const tracked = fs.readFileSync(P('wrangler.toml'), 'utf8'), localOld = readOr(P(LOCAL));
   const lst = await wr(['kv', 'namespace', 'list']); if (lst.code !== 0) throw fail('`wrangler kv namespace list`', lst);
   const nss = parseKvList(lst.out);
   const have = [localOld && kvIdOf(localOld, LOCAL), kvIdOf(tracked)].find(id => id && nss.some(n => n.id === id));
-  let kv = have; const title = `${workerName(tracked)}-KIS_CACHE`;
-  if (kv) say(`2/7 KV: 이 계정의 네임스페이스 사용 (${kv})`);
-  else {
+  let kv = have, kvNote = ''; const title = `${workerName(tracked)}-KIS_CACHE`;
+  if (!kv) {
     const same = nss.filter(n => n.title === title || n.title === 'KIS_CACHE'); // wrangler names a created namespace <worker>-KIS_CACHE; dashboard-made ones are often just KIS_CACHE
-    if (same.length > 1) throw new Stop(`KV: 제목 "${title}" 또는 "KIS_CACHE" 네임스페이스가 ${same.length}개 (${same.map(n => n.id).join(', ')}). 해결: Cloudflare 대시보드에서 쓰지 않는 것을 지우고 다시 실행하세요.`);
-    if (same.length && await yes(`이 계정에 KV 네임스페이스 "${clean(same[0].title)}" (${same[0].id})가 있습니다. 이걸 쓸까요?`, true)) { kv = same[0].id; say('2/7 KV: 기존 네임스페이스 재사용'); }
-    if (!kv) {
+    if (same.length > 1) throw new Stop(`KV 네임스페이스 "${title}" 또는 "KIS_CACHE"가 ${same.length}개입니다.\n해결: 대시보드에서 쓰지 않는 것을 지우고 다시 실행하세요.`);
+    if (same.length) { kv = same[0].id; kvNote = ` (기존 "${clean(same[0].title)}" ${kv} 사용)`; }
+    else {
       if (nss.length) { // e.g. a namespace made before setup existed: offer it instead of starting with an empty cache
         say('이 계정의 KV 네임스페이스:'); nss.slice(0, 20).forEach((n, i) => say(`  ${i + 1}) ${clean(n.title)}  ${n.id}`));
         const a = await asked('재사용할 번호 (새로 만들려면 Enter): '), k = nss[Number(a) - 1];
-        if (a && !k) throw new Stop(`KV: 번호 "${clean(a)}"가 목록에 없음. 해결: 다시 실행해 1~${Math.min(nss.length, 20)} 중에서 고르세요.`);
-        if (k) kv = k.id;
+        if (a && !k) throw new Stop(`KV 번호 "${clean(a)}"가 목록에 없습니다.\n해결: 다시 실행해 1~${Math.min(nss.length, 20)} 중에서 고르세요.`);
+        if (k) { kv = k.id; kvNote = ` (기존 "${clean(k.title)}" ${kv} 사용)`; }
       }
       if (!kv) {
         const r = await wr(['kv', 'namespace', 'create', 'KIS_CACHE']); if (r.code !== 0) throw fail('`wrangler kv namespace create`', r);
         if (readOr(P('wrangler.toml')) !== tracked) writeAtomic(P('wrangler.toml'), tracked); // some wrangler versions offer to edit the config themselves: keep the tracked file as it was
         const m = [...new Set((r.out + r.err).match(/\b[0-9a-f]{32}\b/g) || [])];
-        if (m.length !== 1) throw new Stop('KV 네임스페이스는 만들어졌지만 출력에서 id를 하나로 읽지 못함. 해결: `npx wrangler kv namespace list`에서 id를 확인하고 npm run setup을 다시 실행해 번호로 고르세요.');
-        kv = m[0]; applied.push(`KV 네임스페이스 생성 (${kv})`);
-        say(`2/7 KV: 새 네임스페이스 생성 (${kv})`);
+        if (m.length !== 1) throw new Stop('KV는 만들어졌지만 id를 읽지 못했습니다.\n해결: npm run setup을 다시 실행해 번호로 고르세요.');
+        kv = m[0]; applied.push(`KV 네임스페이스 생성 (${kv})`); kvNote = ' (새로 만듦)';
       }
     }
   }
   const local = withKvId(tracked, kv);
   if (local !== localOld) { writeAtomic(P(LOCAL), local); applied.push(`${LOCAL} 작성 (KV id 반영, git 제외 파일)`); }
+  say(`2/7 KV 준비 완료${kvNote}`);
 
   // 3. ids.js
-  say('\n복제한 Invest 페이지 주소와 Notion 토큰이 필요합니다. 토큰은 화면에 보이지 않고 파일에도 저장되지 않습니다.');
+  say('\n복제한 Invest 페이지 주소와 Notion 토큰을 입력하세요 (토큰은 화면에 보이지 않고 저장되지 않습니다).');
   const pageId = findPageId(await asked('Invest 페이지 URL: '));
   const token = await asked('Notion 토큰: ', { hidden: true }); known.push(token);
   const api = notionApi(token, fetchImpl, timeoutMs);
@@ -305,69 +298,60 @@ export async function setup({ dir, io, run: runIn = run, fetch: fetchImpl = fetc
     say('워크스페이스 사용자:'); list.forEach((u, i) => say(`  ${i + 1}) ${u.name}`));
     return list[Number(await asked('알림(멘션) 받을 사용자 번호: ')) - 1]?.id; } });
   const example = fs.readFileSync(P('src/ids.example.js'), 'utf8'), fresh = renderIds(example, ids), idsFile = P('src/ids.js'), oldIds = readOr(idsFile);
-  if (oldIds === fresh) say('3/7 ids.js: 이미 최신');
-  else {
-    const placeholder = oldIds == null || idsDiff(example, oldIds).length === 0 || idsDiff(oldIds, fresh).length === 0; // missing, the example copy, or same values (comments only differ) // missing, or the copy of the example that `npm test` makes
+  if (oldIds !== fresh) {
+    const placeholder = oldIds == null || idsDiff(example, oldIds).length === 0 || idsDiff(oldIds, fresh).length === 0; // missing, the example copy (that `npm test` makes), or same values (comments only differ)
     if (!placeholder) { say('ids.js가 이미 있고 값이 다릅니다:'); idsDiff(oldIds, fresh).forEach(say); }
-    if (placeholder || await yes('ids.js를 덮어쓸까요?')) { writeAtomic(idsFile, fresh); applied.push('src/ids.js 작성'); say('3/7 ids.js 작성'); }
-    else say('3/7 ids.js: 기존 파일 유지');
+    if (placeholder || await yes('ids.js를 덮어쓸까요?')) { writeAtomic(idsFile, fresh); applied.push('src/ids.js 작성'); }
   }
-  const missingCols = NEW_COLS.filter(([k, c]) => !cols[k].has(c)), manual = [], tbl = k => (k === 'PORT_DS' ? '포트폴리오' : '보유 종목');
-  if (missingCols.length) {
-    say(`Notion에 없는 칸: ${missingCols.map(([k, c]) => `${tbl(k)} 표 "${c}"`).join(', ')} (텍스트 칸, 없어도 동작하지만 해당 기능은 빠집니다)`);
-    if (await yes('이 칸을 Notion에 추가할까요?')) for (const [k, c] of missingCols) { await api('PATCH', `/data_sources/${ids[k]}`, { properties: { [c]: { rich_text: {} } } }); applied.push(`Notion 칸 추가: ${c}`); }
-    else manual.push(...missingCols.map(([k, c]) => `Notion ${tbl(k)} 표에 텍스트 칸 "${c}" 만들기`));
-  }
+  const tbl = k => (k === 'PORT_DS' ? '포트폴리오' : '보유 종목'), missingCols = NEW_COLS.filter(([k, c]) => !cols[k].has(c));
+  for (const [k, c] of missingCols) { await api('PATCH', `/data_sources/${ids[k]}`, { properties: { [c]: { rich_text: {} } } }); applied.push(`Notion 칸 추가: ${c}`); }
+  if (missingCols.length) say(`Notion에 칸 추가: ${missingCols.map(([k, c]) => `${tbl(k)} 표 "${c}"`).join(', ')}`);
+  say('3/7 Notion ID 확인');
 
-  // 4. secrets: ask and check everything first; upload after the deploy (see below)
+  // 4. accounts: check everything first; upload after the deploy (see below)
   const lstS = await wr(['secret', 'list', '--config', LOCAL]);
-  let existing = null; try { existing = new Set(JSON.parse(lstS.out.slice(lstS.out.indexOf('['), lstS.out.lastIndexOf(']') + 1)).map(x => x.name)); } catch {}
-  if (!existing) { existing = new Set(); say('(기존 시크릿 목록을 읽지 못함: Worker가 아직 없거나 조회 실패로 보고 모두 새로 묻습니다.)'); }
-  const todo = {}, kept = new Set(); let generated = null;
-  for (const s of SECRETS) {
-    if (existing.has(s.name) && await yes(`${s.name}: 이미 등록돼 있습니다. 그대로 둘까요?`, true)) {
-      kept.add(s.name);
-      if (s.name === 'NOTION_TOKEN') say('  NOTION_TOKEN: Worker는 등록돼 있는 토큰을 그대로 씁니다. 방금 입력한 토큰은 ID 찾기에만 썼습니다.');
-      continue;
-    }
-    if (s.name === 'NOTION_TOKEN') { todo[s.name] = token; continue; }
-    if (s.name === 'ACCOUNTS' && (kept.has('CANO') || kept.has('ISA_NAME'))) say('  (CANO 또는 ISA_NAME을 그대로 두어 값을 모릅니다: ACCOUNTS가 ISA와 이름·계좌가 겹치는지는 Worker가 실행할 때만 검사됩니다.)');
-    for (;;) {
-      const v = await asked(`${s.q}: `, { hidden: true });
-      if (!v && s.name === 'WEBHOOK_SECRET') { generated = crypto.randomBytes(24).toString('base64url'); todo[s.name] = generated; known.push(generated); break; }
-      if (!v && s.optional) { if (existing.has(s.name)) kept.add(s.name); break; }
-      const bad = !v ? '값이 비어 있음' : s.check?.(v) ?? (s.name === 'ACCOUNTS' ? parseAccounts(v, { name: todo.ISA_NAME || 'ISA', cano: todo.CANO, prdt: todo.ACNT_PRDT_CD }).error ?? null : null);
-      if (bad) { say(`  거절: ${bad.startsWith(s.name) ? '' : s.name + ' '}${bad}. 다시 입력하세요.`); continue; }
-      todo[s.name] = v; known.push(v); break;
-    }
-  }
+  let existing = lstS.code === 0 ? parseSecretList(lstS.out) : null; const listed = !!existing; // not readable = the Worker may not exist yet: listed again after the deploy
+  if (!existing) existing = new Set();
+  const plan = planSync(L, existing); // stops before anything is uploaded when a blank key cell has no secret behind it
+  known.push(...plan.secrets, L.isa.cano, ...L.extras.map(x => x.cano)); // keys and account numbers: scrubbed from anything printed
+  const todo = Object.fromEntries(plan.todo); let generated = null;
+  todo.NOTION_TOKEN = token; // typed in this run: always the one the Worker gets
+  say(`4/7 계좌 ${1 + L.extras.length}개 확인`);
 
-  // 5. tests, 6. deploy, then the secrets. Secrets go last on purpose: `wrangler secret put` on a Worker that does not exist yet asks "create it?" and cannot answer without a terminal,
+  // 5. tests, 6. deploy, 7. secrets. Secrets go last on purpose: `wrangler secret put` on a Worker that does not exist yet cannot create it without a terminal,
   // while a deploy creates the Worker. It also means a failed test or deploy never leaves a generated WEBHOOK_SECRET uploaded but unseen.
   const t = await runIn('npm', ['test'], { cwd: dir, timeout: 300e3 });
-  if (t.code !== 0) throw new Stop(`테스트 실패: 배포하지 않았습니다.\n${scrub((t.out + t.err).trim()).split('\n').slice(-25).join('\n')}\n해결: 위 오류를 고친 뒤 다시 실행하세요.`);
+  if (t.code !== 0) throw new Stop(`테스트 실패: 배포하지 않았습니다.\n${scrub((t.out + t.err).trim()).split('\n').slice(-10).join('\n')}\n해결: 위 오류를 고친 뒤 다시 실행하세요.`);
   say('5/7 테스트 통과');
-  const d = await wr(['deploy', '--config', LOCAL], { timeout: 300e3 }); if (d.code !== 0) throw fail('`wrangler deploy`', d);
-  applied.push('Worker 배포');
+  const dep = ['deploy', '--config', LOCAL];
+  let d = await wr(dep, { timeout: 300e3 }), deployed = false;
+  if (d.code !== 0 && SUB_RE.test(d.out + d.err)) { // a new Cloudflare account has no workers.dev name yet; wrangler asks for it only with a terminal (wrangler-dist/cli.js:61265 confirm, :61321 name prompt, :61302 / :61311 the message without one)
+    const link = SUB_LINK.exec(d.out + d.err)?.[0] ?? 'https://dash.cloudflare.com';
+    const stop = new Stop(`workers.dev 주소 이름이 없어 배포하지 못했습니다.\n해결: ${link} 의 Workers & Pages에서 workers.dev 서브도메인을 만들고 npm run setup을 다시 실행하세요.`);
+    if (!tty) throw stop;
+    say('workers.dev 주소 이름이 아직 없습니다. 아래 질문에 답해 만드세요.');
+    if ((await hold(() => wr(dep, { inherit: true, timeout: 600e3 }))).code !== 0) throw stop;
+    applied.push('Worker 배포'); deployed = true;
+    d = await wr(dep, { timeout: 300e3 }); // the same deploy again, captured: it prints the Worker address
+    if (d.code !== 0) throw new Stop('Worker는 배포됐지만 Worker 주소를 읽지 못했습니다.\n해결: npm run setup을 다시 실행하세요.');
+  }
+  if (d.code !== 0) throw fail('`wrangler deploy`', d);
+  if (!deployed) applied.push('Worker 배포');
   const url = /https:\/\/[a-z0-9.-]+\.workers\.dev/i.exec(d.out + d.err)?.[0];
   say('6/7 배포 완료');
-  const sent = [];
+  if (!listed) { const l2 = await wr(['secret', 'list', '--config', LOCAL]), e2 = l2.code === 0 ? parseSecretList(l2.out) : null; if (!e2) throw fail('`wrangler secret list`', l2); existing = e2; plan.orphans = planSync(L, e2).orphans; }
+  if (!existing.has('WEBHOOK_SECRET')) { generated = crypto.randomBytes(24).toString('base64url'); todo.WEBHOOK_SECRET = generated; known.push(generated); } // an existing one stays: the buttons already hold it
   for (const [name, value] of Object.entries(todo)) {
     const r = await wr(['secret', 'put', name, '--config', LOCAL], { input: value });
     if (r.code !== 0) throw fail(`시크릿 ${name} 등록`, r);
-    sent.push(name); applied.push(`시크릿 ${name} 등록`);
-    if (value === generated) say(`\nWEBHOOK_SECRET 등록 완료. 지금 복사해 두세요 (다시 표시하지 않습니다). Notion 버튼 헤더 X-Webhook-Secret에 넣을 값:\n${generated}\n`);
+    applied.push(`시크릿 ${name} 등록`);
+    if (value === generated) say(`\nWEBHOOK_SECRET 등록 완료. 버튼 헤더에 넣을 값입니다 (아래에 한 번 더 보여 줍니다):\n${generated}\n`); // shown at once: a kill before the final block must not lose a value that cannot be read back
   }
-  say(`6/7 시크릿: ${sent.length ? sent.join(', ') + ' 등록' : '변경 없음'}`);
-
-  // 7. what is left by hand
-  say('\n7/7 남은 일 (Notion 버튼은 직접 연결해야 합니다)');
-  say(`Worker 주소: ${url ?? '(배포 출력에서 찾지 못함: Cloudflare 대시보드 > Workers에서 확인)'}`);
-  say('버튼마다 "웹훅 보내기" (POST), 헤더 X-Webhook-Secret:');
-  for (const [label, p] of [['지금 갱신', ROUTES.refresh], ['주문 미리보기', ROUTES.preview], ['리밸런싱 미리보기', ROUTES.rebal], ['계산가 주문', ROUTES.execute], ['시장가 주문', ROUTES.market]]) say(`  ${label.padEnd(10)} ${(url ?? 'https://<Worker 주소>') + p}`);
-  say(generated ? 'X-Webhook-Secret 값: 위에 표시한 값입니다.' : 'X-Webhook-Secret 값: 직접 입력했거나 기존 값을 유지했습니다 (표시하지 않음).');
-  manual.forEach(m => say(`- ${m}`));
-  say('첫 확인: 장중(평일 09:00~15:55 KST) 첫 cron 이후 Overview 콜아웃이 채워지는지 봅니다.');
+  say('7/7 시크릿 등록 완료');
+  say(`\nWorker 주소: ${url ?? '(Cloudflare 대시보드 > Workers에서 확인)'}`);
+  say('Notion 버튼마다 "웹훅 보내기" (POST):'); for (const [label, p] of BUTTONS) say(`  ${label.padEnd(10)} ${(url ?? 'https://<Worker 주소>') + p}`);
+  say(`  X-Webhook-Secret: ${generated ?? '기존 값 (버튼에 이미 넣은 값)'}\n`);
+  await finishSync({ L, plan, yes, say, applied, del: makeDel(wr, fail, LOCAL), fsio: fsio });
 }
 
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {

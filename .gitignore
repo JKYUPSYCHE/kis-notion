@@ -8,3 +8,5 @@ worker/src/ids.js
 worker/wrangler.local.toml
 worker/*.tmp
 worker/src/*.tmp
+install.txt
+account.csv

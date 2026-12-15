@@ -1,4 +1,4 @@
-import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, parseAccounts, acctState, mapIrp, inclCodes, ORDER_MAX_AGE_MS, annualLine, xirrLine, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
+import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, parseAccounts, parseAcctKey, acctKeyName, realizedRun, acctState, mapIrp, inclCodes, ORDER_MAX_AGE_MS, annualLine, xirrLine, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
 import { SUMMARY_PAGE, DASH_BLOCK, HOLD_DS, PORT_DS, DAILY_DS, CMP_DS, ASSET_DS, MONTH_DS, INVEST_PAGE, NOTIFY_USER } from './ids.js'; // your Notion page/DB/user ids: copy ids.example.js to ids.js
 import { ROUTES, ORDER_CARD } from './routes.js';
 
@@ -28,7 +28,7 @@ export function dashText({ stockEval, purchase, cash, total, verdict, now, perf,
     ...(al ? [seg('\n연 운용 수익률(CAGR)  ', {}), seg(al.main, { bold: al.color !== 'default', color: al.color }), ...(al.tail ? [seg(al.tail, {})] : [])] : []),
     ...pl.flatMap(l => [seg('\n' + l.label, {}), seg(l.text, { bold: l.color !== 'default', color: l.color }), ...(l.tail ? [seg(l.tail, {})] : [])]),
     ...(accounts.length || note ? [seg('\n', {})] : []),
-    ...accounts.map(a => seg(`\n${a.name}  ${a.none ? '조회 전' : `총자산 ${won(a.total)} · 예수금 ${won(a.cash)}${a.stale ? ` · 조회 실패 ${hhmm(a.at)} 기준` : ''}`}`, {})),
+    ...accounts.map(a => seg(`\n${a.name}  ${a.none ? (a.nokey ? '앱 키 미등록' : '조회 전') : `총자산 ${won(a.total)} · 예수금 ${won(a.cash)}${a.stale ? ` · 조회 실패 ${hhmm(a.at)} 기준` : ''}`}`, {})),
     ...(note ? [seg('\n' + note, { color: 'red' })] : []),
     seg(`\n\n${ts} 갱신`, { color: 'gray' }),
   ];
@@ -150,9 +150,9 @@ const dict = entries => Object.assign(Object.create(null), Object.fromEntries(en
 const recOf = (rec, name) => (rec && Object.hasOwn(rec, name) ? rec[name] : undefined);
 // KV 'acct' -> {rec} (the stored map; {} when never written) or {fail} (the read failed or the value is corrupt: reported as that, never as 'not fetched')
 const readAcct = async env => { try { return { rec: JSON.parse((await env.KIS_CACHE.get('acct')) ?? '{}') ?? {} }; } catch (e) { return { fail: e instanceof SyntaxError ? 'acct 값 손상' : errMsg(e, 60) }; } };
-// An extra account's own env: its keys and account number, and its own token cache key ('token:<name>'; the ISA's 'token' is never touched).
-const acctEnv = (env, a) => ({ ...env, APP: a.APP, APP_SECRET: a.APP_SECRET, CANO: a.CANO, ACNT_PRDT_CD: a.ACNT_PRDT_CD, KIS_CACHE: {
-  get: k => env.KIS_CACHE.get(k === 'token' ? `token:${a.name}` : k), put: (k, v, o) => env.KIS_CACHE.put(k === 'token' ? `token:${a.name}` : k, v, o), delete: k => env.KIS_CACHE.delete(k === 'token' ? `token:${a.name}` : k) } });
+// An extra account's own env: its keys (k = parseAcctKey of its ACCT_<cano><prdt> secret) and account number, and its own token cache key ('token:<cano><prdt>'; the ISA's 'token' is never touched).
+const acctEnv = (env, a, k) => { const key = x => (x === 'token' ? `token:${a.cano}${a.prdt}` : x);
+  return { ...env, APP: k.app, APP_SECRET: k.secret, CANO: a.cano, ACNT_PRDT_CD: a.prdt, KIS_CACHE: { get: x => env.KIS_CACHE.get(key(x)), put: (x, v, o) => env.KIS_CACHE.put(key(x), v, o), delete: x => env.KIS_CACHE.delete(key(x)) } }; };
 // 퇴직연금 잔고조회 (IRP). shortcut: unverified live (request params and field names; mapIrp holds the response mapping): fix there once checked against the real account.
 async function kisIrp(env, token) {
   const o1 = []; let o2, fk = '', nk = '', tr = '';
@@ -165,39 +165,58 @@ async function kisIrp(env, token) {
     fk = j.ctx_area_fk100; nk = j.ctx_area_nk100; tr = 'N';
   }
 }
-async function acctBalance(env, a) { // -> {cash, purchase, holdings:[{pdno, prdt_name, hldg_qty, prpr, evlu_amt, pchs_amt}]}
-  const e = acctEnv(env, a), token = { v: await kisToken(e) };
+async function acctBalance(e, a, token) { // e = acctEnv(); -> {cash, purchase, holdings:[{pdno, prdt_name, hldg_qty, prpr, evlu_amt, pchs_amt}]}
   if (a.type === 'irp') return kisIrp(e, token);
   const b = await kisBalance(e, token, 3), n = Number; // 연금저축: same TTTC8434R as the ISA (unverified live for this account type). More than 3 pages (300 rows) = failure, never a partial balance
   return { cash: b.cash, purchase: b.purchase, holdings: b.holdings.map(h => ({ pdno: h.pdno, prdt_name: h.prdt_name, hldg_qty: n(h.hldg_qty), prpr: n(h.prpr), evlu_amt: n(h.evlu_amt), pchs_amt: n(h.pchs_amt) })) };
 }
-// Cron invocation of the extra accounts (own subrequest budget): fetches each, keeps the last good balance when a fetch fails. KV 'acct' = {name: {ok: {at, cash, purchase, holdings}|null, err: {at, msg}|null}}. Never throws.
+const dayAfter = d => d8(new Date(Date.parse(d) + 86400e3).toISOString().slice(0, 10)); // 'YYYY-MM-DD' -> 'YYYYMMDD' of the next day
+// First day of the realized window = the day after the latest daily row before today (the row the snapshot reads as its prev); null = there is none (first snapshot: nothing to subtract). +1 Notion query, cron only.
+async function realFrom(env, today) {
+  const q = await notion(env, 'POST', `/data_sources/${DAILY_DS}/query`, { page_size: 1, filter: { property: '일자', date: { before: today } }, sorts: [{ property: '일자', direction: 'descending' }] });
+  const d = (q.results[0]?.properties['일자']?.date?.start || '').slice(0, 10);
+  return d ? dayAfter(d) : null;
+}
+// Cron invocation of the extra accounts (own subrequest budget): fetches each, keeps the last good balance when a fetch fails. KV 'acct' = {name: {ok: {at, cash, purchase, holdings}|null, err: {at, msg}|null, real?: {at, from, to, v}, realErr?}}. Never throws.
+// Realized P/L (연금저축 only) is fetched only in the runs right before a snapshot (realizedRun: 15:26 and 15:41 KST) and stored with the balance of the SAME run (real.at = ok.at): the snapshot at 15:30 / 15:45 uses that run,
+// so the value covers the window (day after the previous daily row .. today) and is never older than the balance it is read with. Any other run makes no realized call (nothing is subtracted outside a snapshot).
+// shortcut: a failed realized call at 15:41 makes the 15:45 snapshot overwrite the right 15:30 flow with the fallback (same trade-off as the ISA's); upgrade: keep the 15:26 value for a same-day rerun.
+// shortcut: worst case (3 pension accounts, every call retried, every cached token rejected, plus the window query) is about 51 subrequests; measured 42 with those retries (test.js). Upgrade: count calls and skip the rest of the accounts near 45.
 export async function extrasRun(env) {
   try {
     const { accts } = acctCfg(env); if (!accts.length) return;
     const r0 = await readAcct(env); if (r0.fail && r0.fail !== 'acct 값 손상') { console.log('extrasRun skipped: acct unreadable', r0.fail); return; } // an unreadable store is not 'empty': writing now could replace the last good balances with nothing
     const cur = r0.rec ?? {}, next = dict([]), at = Date.now();
+    const today = kstDate(at), to = d8(today), wantReal = realizedRun(at); let fromP; // fromP: the realized window start, looked up once (a failure is shared by every account)
     for (const a of accts) {
-      try { next[a.name] = { ok: { at, ...await acctBalance(env, a) }, err: null }; }
-      catch (e) { next[a.name] = { ok: recOf(cur, a.name)?.ok ?? null, err: { at, msg: errMsg(e, 80) } }; }
+      const k = parseAcctKey(env[acctKeyName(a)]), prev = recOf(cur, a.name);
+      if (k.err) { next[a.name] = { ok: null, err: { at, msg: k.err } }; continue; } // no usable key: treated like a never-fetched account
+      const e = acctEnv(env, a, k);
+      try {
+        const token = { v: await kisToken(e) }, rec = next[a.name] = { ok: { at, ...await acctBalance(e, a, token) }, err: null };
+        if (wantReal && a.type === 'pension') try { // shortcut: unverified live (TTTC8708R on a 연금저축 account); a failure only means this account's realized P/L is not subtracted today
+          const from = await (fromP ??= realFrom(env, today));
+          if (from) rec.real = { at, from, to, v: await realizedSince(e, token, from, to) };
+        } catch (e2) { rec.realErr = errMsg(e2, 80); }
+      } catch (e2) { next[a.name] = { ok: prev?.ok ?? null, err: { at, msg: errMsg(e2, 80) }, ...(prev?.ok && prev.real && { real: prev.real }) }; }
     }
     await env.KIS_CACHE.put('acct', JSON.stringify(next));
   } catch (e) { console.log('extrasRun failed', errMsg(e, 80)); }
 }
 // The stored records as seen by the refresh / previews / snapshot. read = readAcct() result. X = accounts with a balance (last good, maybe stale), notes = lines for 메시지 / the card,
-// missing = accounts never fetched (left out as if not added yet: they block nothing), old = accounts whose last good balance is too old for an order plan, fail = the store could not be read.
+// missing = accounts never fetched or without a key (left out as if not added yet: they block nothing; nokey = the ones without a key), old = accounts whose last good balance is too old for an order plan, fail = the store could not be read.
 function extrasView(cfg, read, now) {
-  const X = [], notes = [], missing = [], old = [], fail = read?.fail ?? null;
+  const X = [], notes = [], missing = [], nokey = new Set(), old = [], fail = read?.fail ?? null;
   if (fail) notes.push(`추가 계좌 잔고를 읽지 못함 (KV: ${fail}): 합산에서 제외`);
   for (const a of fail ? [] : cfg.accts) {
     const r = recOf(read?.rec, a.name), s = acctState(r, now);
-    if (!s.have) { missing.push(a.name); notes.push(`계좌 ${a.name} 잔고 미조회: 합산에서 제외${r?.err ? ` (${r.err.msg})` : ''}`); continue; }
+    if (!s.have) { missing.push(a.name); if (r?.err?.msg === '앱 키 미등록') nokey.add(a.name); notes.push(`계좌 ${a.name} 잔고 미조회: 합산에서 제외${r?.err ? ` (${r.err.msg})` : ''}`); continue; }
     if (now - s.at > ORDER_MAX_AGE_MS) old.push(a.name);
     if (s.stale) notes.push(`계좌 ${a.name} 조회 실패 ${hhmm(s.at)} 기준 값 사용${r.err ? ` (${r.err.msg})` : ''}`);
     const ev = r.ok.holdings.reduce((t, h) => t + Number(h.evlu_amt), 0);
-    X.push({ ...a, bal: r.ok, at: s.at, stale: s.stale, total: ev + r.ok.cash });
+    X.push({ ...a, bal: r.ok, at: s.at, stale: s.stale, total: ev + r.ok.cash, real: r.real, realErr: r.realErr });
   }
-  return { X, notes, missing, old, fail, cash: X.reduce((t, x) => t + x.bal.cash, 0), purchase: X.reduce((t, x) => t + x.bal.purchase, 0),
+  return { X, notes, missing, nokey, old, fail, cash: X.reduce((t, x) => t + x.bal.cash, 0), purchase: X.reduce((t, x) => t + x.bal.purchase, 0),
     err: fail ? `추가 계좌 잔고를 읽지 못함 (KV: ${fail}): 주문 계획 중단` : old.length ? `계좌 ${old.join(', ')} 잔고가 ${ORDER_MAX_AGE_MS / 60e3}분 넘게 갱신 안 됨: 주문 계획 중단` : null };
 }
 
@@ -300,7 +319,7 @@ async function loadPlan(env, tok, pre, sum) {
   rows.forEach((r, i) => { if (c.dups[i]) notes.push(`${r.name}: 종목코드 ${r.code} 중복, 건너뜀`); });
   if (c.truncated) notes.push('매수 계산이 반복 한도에서 중단됨 (예산이 매우 큼)');
   // extra accounts: cash/purchase here stay the ISA's (orders spend only that); cashAll/purchaseAll are the combined figures shown on the summary and Overview
-  const accts = cfg.accts.length ? [{ name: isa, total: holdings.reduce((t, h) => t + Number(h.prpr) * Number(h.hldg_qty), 0) + cash, cash }, ...cfg.accts.map(a => { const x = xv.X.find(y => y.name === a.name); return x ? { name: a.name, total: x.total, cash: x.bal.cash, at: x.at, stale: x.stale } : { name: a.name, none: true }; })] : [];
+  const accts = cfg.accts.length ? [{ name: isa, total: holdings.reduce((t, h) => t + Number(h.prpr) * Number(h.hldg_qty), 0) + cash, cash }, ...cfg.accts.map(a => { const x = xv.X.find(y => y.name === a.name); return x ? { name: a.name, total: x.total, cash: x.bal.cash, at: x.at, stale: x.stale } : { name: a.name, none: true, nokey: xv.nokey.has(a.name) }; })] : [];
   const acctCol = cfg.accts.length > 0 && ds.results.some(p => '계좌' in p.properties); // the 계좌 column of the holdings table exists (seen on an existing row)
   if (cfg.accts.length && ds.results.length && !acctCol) notes.push("보유 종목 표에 '계좌' 칸 없음: 계좌 표시 생략");
   return { quote: code => quotes.get(code) ?? kisQuote(env, token, code), notes, token, cash, purchase, cashAll: cash + xv.cash, purchaseAll: purchase + xv.purchase, rows, c, budget, keep, keepMissing, tolPp, targetErr, stale, partial, accts, acctCol, cfgNote: cfg.error ? cfg.error + ': 추가 계좌 제외' : null, xv };
@@ -420,7 +439,7 @@ async function snapExtras(env, cfg) {
   if (v.missing.length) out.notes.push(`계좌 ${v.missing.join(', ')} 잔고 미조회: 합산 없이 기록 (첫 잔고는 순유입으로 처리)`);
   for (const x of v.X) {
     const ev = x.total - x.bal.cash;
-    out.items.push({ name: x.name, p: x.bal.purchase, c: x.bal.cash, t: x.total }); out.stockEval += ev; out.purchase += x.bal.purchase; out.cash += x.bal.cash;
+    out.items.push({ name: x.name, p: x.bal.purchase, c: x.bal.cash, t: x.total, type: x.type, at: x.at, real: x.real, realErr: x.realErr }); out.stockEval += ev; out.purchase += x.bal.purchase; out.cash += x.bal.cash;
     if (x.stale) out.warns.push(`계좌 ${x.name} 조회 실패 ${hhmm(x.at)} 기준 값 사용`);
   }
   return out;
@@ -465,7 +484,7 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }, ext = 
   const ymd = d8(today), ymdOf = (pg) => d8((pg.properties['일자'].date?.start || '').slice(0, 10));
   let realized = null; // window since prev row: only for the flow estimate
   if (pv) {
-    try { realized = await realizedSince(env, token, new Date(Date.parse(ymdOf(pv).replace(/(\d{4})(\d\d)(\d\d)/, '$1-$2-$3')) + 86400e3).toISOString().slice(0, 10).replace(/-/g, ''), ymd); }
+    try { realized = await realizedSince(env, token, dayAfter((pv.properties['일자'].date?.start || '').slice(0, 10)), ymd); }
     catch (e) { warns.push(`실현손익 조회 실패(${em(e)}), 순유입은 단순 추정`); }
   }
   let pcum = { realizedCum: null, totalPnl: null };
@@ -489,9 +508,19 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }, ext = 
   for (const [n, [p0, c0, t0]] of Object.entries(aToday)) if (!was || !Object.hasOwn(was, n)) flowAdj += t0 - p0 - c0; // new account
   for (const [n, [p0, c0, t0]] of Object.entries(was || {})) if (!Object.hasOwn(aToday, n)) { flowAdj -= t0 - p0 - c0; gone.push(n); } // removed account: unset / [] / invalid ACCOUNTS all end here
   if (gone.length) bikoOnly.push(`계좌 ${gone.join(', ')} 제외됨: 잔고 전체를 순유입으로 처리`);
-  if (ext?.items.length) bikoOnly.push(`합산 계좌 ${ext.items.map(i => i.name).join(', ')}: 실현손익 미반영(순유입=매입금액+예수금 증감)`);
+  // 연금저축 realized P/L (fetched by the extras cron with the balance read here): subtracted for accounts the previous row already included, only when it is the same run as the balance (real.at = at) and covers
+  // exactly the window day-after-prev .. today. Anything else (IRP, no value, failed fetch, mismatch, ISA realized unavailable) = today's estimate for that account, said in 비고 (a 메시지 line would cost 2 subrequests).
+  const applied = new Set(), noted = new Set(); let xReal = 0; // noted: accounts that already have their own 'realized P/L failed' line
+  if (pv && realized != null) for (const i of ext?.items ?? []) {
+    if (i.type !== 'pension' || !was || !Object.hasOwn(was, i.name)) continue;
+    const r = i.real;
+    if (r && r.at === i.at && r.from === dayAfter(pvDay) && r.to === ymd && Number.isFinite(r.v)) { xReal += r.v; applied.add(i.name); }
+    else { noted.add(i.name); bikoOnly.push(`계좌 ${i.name} 실현손익 ${i.realErr ? `조회 실패(${i.realErr})` : '값 없음 또는 기간·시점 불일치'}: 순유입은 단순 추정`); }
+  }
+  const unapplied = (ext?.items ?? []).filter(i => !applied.has(i.name) && !noted.has(i.name));
+  if (unapplied.length) bikoOnly.push(`합산 계좌 ${unapplied.map(i => i.name).join(', ')}: 실현손익 미반영(순유입=매입금액+예수금 증감)`);
   const aStore = ext || h0?.a ? aToday : undefined; // flows.a is written only once extra accounts were ever involved: without them flows stays as it was
-  const m = snapshotMath({ total, stockEval, purchase, cash, realized, flowAdj, prev: pv && {
+  const m = snapshotMath({ total, stockEval, purchase, cash, realized: realized == null ? null : realized + xReal, flowAdj, prev: pv && {
     total: getNum(pv, '총자산'), purchase: getNum(pv, '매입금액'), cash: getNum(pv, '예수금'), cum: getNum(pv, '누적 수익률') } });
   // index baseline = first recorded row's level; if today's row is itself the first, baseline is today (cum 0)
   const exToday = todayQ.results[0]; // rerun: a failed fetch keeps the value already stored today

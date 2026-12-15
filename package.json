@@ -1,0 +1,1 @@
+{"name":"kis-notion","private":true,"scripts":{"setup":"npm --prefix worker run setup --","account":"npm --prefix worker run account --","deploy":"npm --prefix worker run deploy --","test":"npm --prefix worker test --"}}
