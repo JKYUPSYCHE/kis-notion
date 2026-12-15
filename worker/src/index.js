@@ -1,5 +1,6 @@
-import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, annualLine, xirrLine, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
+import { CODE_RE, matchOrderRows, compute, snapshotMath, indexCum, profitCum, principal, isMonthEnd, parseAccounts, acctState, mapIrp, inclCodes, ORDER_MAX_AGE_MS, annualLine, xirrLine, flowXirr, perfCols, monthlyRows, perfLines, shiftMonth, MAX_LEGS, pickItem, limitPrice, checkPreview, checkFunds, windowOk, marketBuyQty, drifted, sellLimitPrice, capOrders, rebalPlan, fillLines, checkSells, openOrders, sellsFilled, afterCutoff, normOdno, orderTotal, kst, kstDate, hhmm, kstHms, d8 } from './compute.js';
 import { SUMMARY_PAGE, DASH_BLOCK, HOLD_DS, PORT_DS, DAILY_DS, CMP_DS, ASSET_DS, MONTH_DS, INVEST_PAGE, NOTIFY_USER } from './ids.js'; // your Notion page/DB/user ids: copy ids.example.js to ids.js
+import { ROUTES, ORDER_CARD } from './routes.js';
 
 const KIS = 'https://openapi.koreainvestment.com:9443';
 const NOTION = 'https://api.notion.com/v1';
@@ -10,7 +11,7 @@ const errMsg = (e, n) => String(e?.message || e).slice(0, n);
 
 // Korean convention: gain red ▲, loss blue ▼.
 const VERDICT_TEXT = { '정상': '정상 · 목표 비중 범위 안', '리밸런싱 필요': '리밸런싱 필요 · 목표 비중 이탈' }; // display only; the stored 판정 value stays
-export function dashText({ stockEval, purchase, cash, total, verdict, now, perf }) {
+export function dashText({ stockEval, purchase, cash, total, verdict, now, perf, accounts = [], note = null }) { // accounts/note: only with extra accounts configured (or a bad ACCOUNTS secret)
   const al = annualLine(perf), xl = xirrLine(perf), pl = perfLines(perf);
   const pnl = stockEval - purchase, rate = purchase > 0 ? pnl / purchase : 0;
   const color = pnl > 0 ? 'red' : pnl < 0 ? 'blue' : 'default';
@@ -26,6 +27,9 @@ export function dashText({ stockEval, purchase, cash, total, verdict, now, perf 
     ...(al && xl ? [seg('\n연평균 수익률(XIRR)  ', {}), seg(xl.main, { bold: xl.color !== 'default', color: xl.color })] : []),
     ...(al ? [seg('\n연 운용 수익률(CAGR)  ', {}), seg(al.main, { bold: al.color !== 'default', color: al.color }), ...(al.tail ? [seg(al.tail, {})] : [])] : []),
     ...pl.flatMap(l => [seg('\n' + l.label, {}), seg(l.text, { bold: l.color !== 'default', color: l.color }), ...(l.tail ? [seg(l.tail, {})] : [])]),
+    ...(accounts.length || note ? [seg('\n', {})] : []),
+    ...accounts.map(a => seg(`\n${a.name}  ${a.none ? '조회 전' : `총자산 ${won(a.total)} · 예수금 ${won(a.cash)}${a.stale ? ` · 조회 실패 ${hhmm(a.at)} 기준` : ''}`}`, {})),
+    ...(note ? [seg('\n' + note, { color: 'red' })] : []),
     seg(`\n\n${ts} 갱신`, { color: 'gray' }),
   ];
 }
@@ -80,16 +84,16 @@ async function kisGet(env, token, path, trId, params, extra = {}, retry = true) 
   return { j, cont: r.headers.get("tr_cont") };
 }
 
-async function kisBalance(env, token) {
+async function kisBalance(env, token, pages = 10) {
   const holdings = []; let summary, fk = '', nk = '', tr = '';
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < pages; i++) {
     const { j, cont } = await kisGet(env, token, '/uapi/domestic-stock/v1/trading/inquire-balance', 'TTTC8434R', {
       CANO: env.CANO, ACNT_PRDT_CD: env.ACNT_PRDT_CD, AFHR_FLPR_YN: 'N', OFL_YN: '', INQR_DVSN: '02', UNPR_DVSN: '01',
       FUND_STTL_ICLD_YN: 'N', FNCG_AMT_AUTO_RDPT_YN: 'N', PRCS_DVSN: '00', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk,
     }, { tr_cont: tr });
     holdings.push(...j.output1); summary = j.output2?.[0];
     if (cont !== 'F' && cont !== 'M') break;
-    if (i === 9) throw new Error('KIS balance: more than 10 pages');
+    if (i === pages - 1) throw new Error(`KIS balance: more than ${pages} pages`);
     fk = j.ctx_area_fk100; nk = j.ctx_area_nk100; tr = 'N';
   }
   // cash = prvs_rcdl_excc_amt (D+2 settled deposit): consistent with holdings already containing just-bought shares.
@@ -136,6 +140,67 @@ async function kisPost(env, token, path, trId, body) {
   return { ok: known && r.ok && j.rt_cd === '0', known, j };
 }
 
+// ---- extra view-only accounts: ACCOUNTS secret. Balance calls only (never orders, buying power or realized P/L). They run in their own cron invocation (extrasRun)
+// and reach the 5-minute refresh / previews / snapshot through KV 'acct' (one read there), so no extra account costs those invocations a KIS call. ----
+const isaName = env => env.ISA_NAME || 'ISA';
+const acctCfg = env => parseAccounts(env.ACCOUNTS, { name: isaName(env), cano: env.CANO, prdt: env.ACNT_PRDT_CD });
+// The second cron in wrangler.toml fires at minutes 1,6,11,...,56 (1 minute after each refresh slot of the first); scheduled() tells the two apart by the minute, not by the cron string.
+const isExtrasSlot = t => new Date(t).getUTCMinutes() % 5 === 1;
+const dict = entries => Object.assign(Object.create(null), Object.fromEntries(entries)); // per-account maps: no prototype, so no account name can hit an inherited key
+const recOf = (rec, name) => (rec && Object.hasOwn(rec, name) ? rec[name] : undefined);
+// KV 'acct' -> {rec} (the stored map; {} when never written) or {fail} (the read failed or the value is corrupt: reported as that, never as 'not fetched')
+const readAcct = async env => { try { return { rec: JSON.parse((await env.KIS_CACHE.get('acct')) ?? '{}') ?? {} }; } catch (e) { return { fail: e instanceof SyntaxError ? 'acct 값 손상' : errMsg(e, 60) }; } };
+// An extra account's own env: its keys and account number, and its own token cache key ('token:<name>'; the ISA's 'token' is never touched).
+const acctEnv = (env, a) => ({ ...env, APP: a.APP, APP_SECRET: a.APP_SECRET, CANO: a.CANO, ACNT_PRDT_CD: a.ACNT_PRDT_CD, KIS_CACHE: {
+  get: k => env.KIS_CACHE.get(k === 'token' ? `token:${a.name}` : k), put: (k, v, o) => env.KIS_CACHE.put(k === 'token' ? `token:${a.name}` : k, v, o), delete: k => env.KIS_CACHE.delete(k === 'token' ? `token:${a.name}` : k) } });
+// 퇴직연금 잔고조회 (IRP). shortcut: unverified live (request params and field names; mapIrp holds the response mapping): fix there once checked against the real account.
+async function kisIrp(env, token) {
+  const o1 = []; let o2, fk = '', nk = '', tr = '';
+  for (let i = 0; i < 3; i++) {
+    const { j, cont } = await kisGet(env, token, '/uapi/domestic-stock/v1/trading/pension/inquire-balance', 'TTTC2208R', {
+      CANO: env.CANO, ACNT_PRDT_CD: env.ACNT_PRDT_CD, ACCA_DVSN_CD: '00', INQR_DVSN: '00', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk }, { tr_cont: tr });
+    o1.push(...(j.output1 || [])); o2 = j.output2;
+    if (cont !== 'F' && cont !== 'M') return mapIrp(o1, o2);
+    if (i === 2) throw new Error('IRP balance: more than 3 pages');
+    fk = j.ctx_area_fk100; nk = j.ctx_area_nk100; tr = 'N';
+  }
+}
+async function acctBalance(env, a) { // -> {cash, purchase, holdings:[{pdno, prdt_name, hldg_qty, prpr, evlu_amt, pchs_amt}]}
+  const e = acctEnv(env, a), token = { v: await kisToken(e) };
+  if (a.type === 'irp') return kisIrp(e, token);
+  const b = await kisBalance(e, token, 3), n = Number; // 연금저축: same TTTC8434R as the ISA (unverified live for this account type). More than 3 pages (300 rows) = failure, never a partial balance
+  return { cash: b.cash, purchase: b.purchase, holdings: b.holdings.map(h => ({ pdno: h.pdno, prdt_name: h.prdt_name, hldg_qty: n(h.hldg_qty), prpr: n(h.prpr), evlu_amt: n(h.evlu_amt), pchs_amt: n(h.pchs_amt) })) };
+}
+// Cron invocation of the extra accounts (own subrequest budget): fetches each, keeps the last good balance when a fetch fails. KV 'acct' = {name: {ok: {at, cash, purchase, holdings}|null, err: {at, msg}|null}}. Never throws.
+export async function extrasRun(env) {
+  try {
+    const { accts } = acctCfg(env); if (!accts.length) return;
+    const r0 = await readAcct(env); if (r0.fail && r0.fail !== 'acct 값 손상') { console.log('extrasRun skipped: acct unreadable', r0.fail); return; } // an unreadable store is not 'empty': writing now could replace the last good balances with nothing
+    const cur = r0.rec ?? {}, next = dict([]), at = Date.now();
+    for (const a of accts) {
+      try { next[a.name] = { ok: { at, ...await acctBalance(env, a) }, err: null }; }
+      catch (e) { next[a.name] = { ok: recOf(cur, a.name)?.ok ?? null, err: { at, msg: errMsg(e, 80) } }; }
+    }
+    await env.KIS_CACHE.put('acct', JSON.stringify(next));
+  } catch (e) { console.log('extrasRun failed', errMsg(e, 80)); }
+}
+// The stored records as seen by the refresh / previews / snapshot. read = readAcct() result. X = accounts with a balance (last good, maybe stale), notes = lines for 메시지 / the card,
+// missing = accounts never fetched (left out as if not added yet: they block nothing), old = accounts whose last good balance is too old for an order plan, fail = the store could not be read.
+function extrasView(cfg, read, now) {
+  const X = [], notes = [], missing = [], old = [], fail = read?.fail ?? null;
+  if (fail) notes.push(`추가 계좌 잔고를 읽지 못함 (KV: ${fail}): 합산에서 제외`);
+  for (const a of fail ? [] : cfg.accts) {
+    const r = recOf(read?.rec, a.name), s = acctState(r, now);
+    if (!s.have) { missing.push(a.name); notes.push(`계좌 ${a.name} 잔고 미조회: 합산에서 제외${r?.err ? ` (${r.err.msg})` : ''}`); continue; }
+    if (now - s.at > ORDER_MAX_AGE_MS) old.push(a.name);
+    if (s.stale) notes.push(`계좌 ${a.name} 조회 실패 ${hhmm(s.at)} 기준 값 사용${r.err ? ` (${r.err.msg})` : ''}`);
+    const ev = r.ok.holdings.reduce((t, h) => t + Number(h.evlu_amt), 0);
+    X.push({ ...a, bal: r.ok, at: s.at, stale: s.stale, total: ev + r.ok.cash });
+  }
+  return { X, notes, missing, old, fail, cash: X.reduce((t, x) => t + x.bal.cash, 0), purchase: X.reduce((t, x) => t + x.bal.purchase, 0),
+    err: fail ? `추가 계좌 잔고를 읽지 못함 (KV: ${fail}): 주문 계획 중단` : old.length ? `계좌 ${old.join(', ')} 잔고가 ${ORDER_MAX_AGE_MS / 60e3}분 넘게 갱신 안 됨: 주문 계획 중단` : null };
+}
+
 const notionReads = (env, sum) => Promise.all([
   sum ?? notion(env, 'GET', `/pages/${SUMMARY_PAGE}`),
   notion(env, 'POST', `/data_sources/${HOLD_DS}/query`, { page_size: 100 }),
@@ -145,10 +210,12 @@ const notionReads = (env, sum) => Promise.all([
 // sum = summary page the caller read seconds ago (execute), so the refresh does not fetch it again.
 // The Notion reads run alongside the KIS token + balance (one KIS call at a time). L.quote(code) = quote already fetched here, else a live one.
 async function loadPlan(env, tok, pre, sum) {
-  const [[sumPage, ds, pf], { token, bal: { holdings, cash, purchase } }] = await Promise.all([pre ?? notionReads(env, sum), (async () => {
+  const cfg = acctCfg(env), now = Date.now();
+  const [[sumPage, ds, pf], { token, bal: { holdings, cash, purchase } }, xrec] = await Promise.all([pre ?? notionReads(env, sum), (async () => {
     const token = tok || { v: await kisToken(env) };
     return { token, bal: await kisBalance(env, token) };
-  })()]);
+  })(), cfg.accts.length ? readAcct(env) : null]); // extra accounts: their last stored balances (1 KV read)
+  const xv = extrasView(cfg, xrec, now), isa = isaName(env);
   const budget = 0; // buy plan spends the deposit (예수금) minus 현금 유지액
   const keepMissing = !('현금 유지액' in sumPage.properties); // order paths refuse; refresh keeps its old default
   const keep = sumPage.properties['현금 유지액']?.number ?? 0;
@@ -156,8 +223,10 @@ async function loadPlan(env, tok, pre, sum) {
   const notes = [];
   const pages = pf.results.map(p => ({
     pf: p.id, name: txt(p.properties['종목명']?.title), code: txt(p.properties['종목코드']?.rich_text).trim().toUpperCase(),
-    target: p.properties['목표 비중']?.number ?? 0, blank: p.properties['목표 비중']?.number == null,
+    target: p.properties['목표 비중']?.number ?? 0, blank: p.properties['목표 비중']?.number == null, incl: inclCodes(txt(p.properties['포함 종목코드']?.rich_text)), // incl: other codes that count toward this asset class
   }));
+  notes.push(...xv.notes); if (cfg.error) notes.push(cfg.error + ': 추가 계좌 제외');
+  if (cfg.accts.length && pf.results.length && !pf.results.some(p => '포함 종목코드' in p.properties)) notes.push("포트폴리오에 '포함 종목코드' 칸 없음: 다른 종목코드는 합산하지 않음");
 
   const tsum = pages.reduce((a, p) => a + p.target, 0);
   if (tsum < 0.99 || tsum > 1.01 || pages.some(p => p.target > 1)) notes.push(`목표 비중 합계 ${(tsum * 100).toFixed(1)}% 또는 1 초과 값 확인 필요`);
@@ -186,42 +255,77 @@ async function loadPlan(env, tok, pre, sum) {
     }
     rows.push({ ...p, code, filled, price, qty, pnl, hold: claim(code, p.name) });
   }
-  const used = new Set(rows.map(r => r.code).filter(Boolean));
+  // asset classes: a portfolio row = one class; its 종목코드 is what the ISA trades, 포함 종목코드 and every extra account's holdings of those codes count toward its weight (row.extra)
+  const fold = cfg.accts.length > 0 || pages.some(p => p.incl.length), codeCls = new Map(), dupCls = new Set();
+  if (fold) rows.forEach((r, i) => { for (const cd of [r.code, ...r.incl]) if (cd) { if (codeCls.has(cd) && codeCls.get(cd) !== i) dupCls.add(cd); else codeCls.set(cd, i); } });
+  const used = new Set([...rows.map(r => r.code), ...codeCls.keys()].filter(Boolean));
+  const addTo = (r, h, who) => { r.extra = (r.extra ?? 0) + Number(h.evlu_amt); r.xPchs = (r.xPchs ?? 0) + Number(h.pchs_amt); r.accts.add(who); if (h.pdno === r.code) r.qtyAll += Number(h.hldg_qty); };
+  const xo = new Map(); // extra-account holdings mapped to no class, by code
+  if (fold) {
+    for (const r of rows) { r.accts = new Set(r.qty > 0 ? [isa] : []); r.qtyAll = r.qty; }
+    for (const h of holdings) { const i = codeCls.get(h.pdno); if (i != null && rows[i].code !== h.pdno) addTo(rows[i], h, isa); }
+    for (const a of xv.X) for (const h of a.bal.holdings) {
+      const i = codeCls.get(h.pdno);
+      if (i != null) addTo(rows[i], h, a.name);
+      else { const x = xo.get(h.pdno) ?? { name: h.prdt_name, code: h.pdno, price: h.prpr, qty: 0, extra: 0, xPchs: 0, accts: new Set() }; x.qty += Number(h.hldg_qty); x.extra += Number(h.evlu_amt); x.xPchs += Number(h.pchs_amt); x.accts.add(a.name); xo.set(h.pdno, x); }
+    }
+  }
   const others = holdings.filter(h => !used.has(h.pdno)); // held but not in the portfolio: target 0 (rebalancing proposes selling it; nothing sells without the button)
-  for (const h of others) rows.push({ name: h.prdt_name, code: h.pdno, target: 0, blank: false, filled: false, price: Number(h.prpr), qty: Number(h.hldg_qty), pnl: Number(h.evlu_pfls_rt) / 100, hold: claim(h.pdno, h.prdt_name) });
+  for (const h of others) {
+    const r = { name: h.prdt_name, code: h.pdno, target: 0, blank: false, filled: false, price: Number(h.prpr), qty: Number(h.hldg_qty), pnl: Number(h.evlu_pfls_rt) / 100, hold: claim(h.pdno, h.prdt_name) };
+    const x = xo.get(h.pdno); // the same code also held in an extra account: one row
+    if (fold) Object.assign(r, { accts: new Set([isa, ...(x?.accts ?? [])]), qtyAll: r.qty + (x?.qty ?? 0), ...(x && { extra: x.extra, xPchs: x.xPchs }) });
+    xo.delete(h.pdno); rows.push(r);
+  }
   if (others.length) notes.push(`포트폴리오에 없는 보유(목표 0%): ${others.map(h => h.prdt_name).join(', ')}`);
+  // held only in extra accounts and in no class: target 0, shown, never ordered (the ISA does not hold it). Written to the holdings table only while the table stays below BIG_BOARD rows (subrequest budget), the rest only counts in the totals
+  const known = x => holdBy.has(x.code) || holdByName.has(norm(x.name)); // rows that already have a hold row are written first, so the written set does not flip (create + archive churn) as balances shift
+  const xrows = [...xo.values()].sort((a, b) => (known(b) - known(a)) || b.extra - a.extra), room = Math.max(0, BIG_BOARD - 1 - rows.length); // BIG_BOARD - 1: keeps the 5-minute refresh within 1 subrequest of its measured worst (34 vs 33) even with the KV read
+  for (const [i, x] of xrows.entries()) { const write = i < room; rows.push({ name: x.name, code: x.code, target: 0, blank: false, filled: false, price: x.price, qty: 0, qtyAll: x.qty, extra: x.extra, xPchs: x.xPchs, accts: x.accts, xonly: true, noWrite: !write, hold: write ? claim(x.code, x.name) : null }); }
+  if (xrows.length) notes.push(`다른 계좌 보유 중 포트폴리오에 없는 종목(목표 0%, 주문 안 함): ${xrows.map(x => `${x.name}(${[...x.accts].join('·')})`).join(', ')}${xrows.length > room ? ` / ${xrows.length - room}종목은 표에 올리지 않음` : ''}`);
+  for (const r of rows) if (r.extra != null) { // combined return of everything counted in the row: (eval - cost) / cost
+    const h = byCode.get(r.code), eval0 = h ? Number(h.evlu_amt) : 0, cost = (h ? Number(h.pchs_amt) : 0) + r.xPchs;
+    r.pnl = cost > 0 ? (eval0 + r.extra - cost) / cost : null;
+  }
   // a code-less portfolio row that matches no holding would leave its holding looking like "not in the portfolio" (target 0 -> sell proposal): order paths refuse
   const bad = rows.filter(r => r.pf && r.code && (!CODE_RE.test(r.code) || r.price == null)).map(r => r.name || r.code); // not held and no quote / malformed code: the plan would be wrong
   const targetErr = pf.has_more ? '포트폴리오 100행 초과' : pages.length > MAX_ROWS ? `포트폴리오 ${pages.length}종목 초과 (최대 ${MAX_ROWS})` : blanks.length ? `목표 비중 비어 있음: ${blanks.join(', ')}` : badRange.length ? `목표 비중 범위 오류 (0~1): ${badRange.join(', ')}` : Math.abs(tsum - 1) > 0.001 ? `목표 비중 합계 ${(tsum * 100).toFixed(1)}% (100% 아님)`
-    : unresolved.length ? `종목코드 없음 (보유 종목명과 불일치): ${unresolved.join(', ')}` : bad.length ? `종목코드 형식 오류 또는 시세 실패: ${bad.join(', ')}` : null;
+    : unresolved.length ? `종목코드 없음 (보유 종목명과 불일치): ${unresolved.join(', ')}` : bad.length ? `종목코드 형식 오류 또는 시세 실패: ${bad.join(', ')}` : dupCls.size ? `종목코드가 여러 자산군에 들어 있음: ${[...dupCls].join(', ')}` : xv.err;
   if (pages.length > MAX_ROWS) notes.push(`포트폴리오 ${pages.length}종목 초과 (최대 ${MAX_ROWS}): 주문 불가`);
   const partial = !!(pf.has_more || ds.has_more); // more than 100 rows: never create/archive on a partial view
   if (partial) notes.push('Notion 100행 초과: 보유 종목 행 생성/정리(보관) 건너뜀');
   const stale = partial || targetErr ? [] : holds.filter(h => !claimed.has(h.id)); // a bad portfolio never archives anything
 
-  const c = compute({ rows, cash, budget, keep, tolPp });
+  const c = compute({ rows, cash, budget, keep, tolPp, cashExtra: xv.cash });
   rows.forEach((r, i) => { if (c.dups[i]) notes.push(`${r.name}: 종목코드 ${r.code} 중복, 건너뜀`); });
   if (c.truncated) notes.push('매수 계산이 반복 한도에서 중단됨 (예산이 매우 큼)');
-  return { quote: code => quotes.get(code) ?? kisQuote(env, token, code), notes, token, cash, purchase, rows, c, budget, keep, keepMissing, tolPp, targetErr, stale, partial };
+  // extra accounts: cash/purchase here stay the ISA's (orders spend only that); cashAll/purchaseAll are the combined figures shown on the summary and Overview
+  const accts = cfg.accts.length ? [{ name: isa, total: holdings.reduce((t, h) => t + Number(h.prpr) * Number(h.hldg_qty), 0) + cash, cash }, ...cfg.accts.map(a => { const x = xv.X.find(y => y.name === a.name); return x ? { name: a.name, total: x.total, cash: x.bal.cash, at: x.at, stale: x.stale } : { name: a.name, none: true }; })] : [];
+  const acctCol = cfg.accts.length > 0 && ds.results.some(p => '계좌' in p.properties); // the 계좌 column of the holdings table exists (seen on an existing row)
+  if (cfg.accts.length && ds.results.length && !acctCol) notes.push("보유 종목 표에 '계좌' 칸 없음: 계좌 표시 생략");
+  return { quote: code => quotes.get(code) ?? kisQuote(env, token, code), notes, token, cash, purchase, cashAll: cash + xv.cash, purchaseAll: purchase + xv.purchase, rows, c, budget, keep, keepMissing, tolPp, targetErr, stale, partial, accts, acctCol, cfgNote: cfg.error ? cfg.error + ': 추가 계좌 제외' : null, xv };
 }
 
-const run = async (env, tok, extra, sum, noRowOps) => writePlan(env, await loadPlan(env, tok, undefined, sum), extra, noRowOps);
+const run = async (env, tok, extra, sum, noRowOps) => writePlan(env, await loadPlan(env, tok, undefined, sum), extra, noRowOps, noRowOps);
 
-const unchanged = (cur, props) => Object.entries(props).every(([k, v]) => ('number' in v ? cur?.[k]?.number ?? null : cur?.[k]?.select?.name ?? null) === ('number' in v ? v.number : v.select?.name ?? null));
+const unchanged = (cur, props) => Object.entries(props).every(([k, v]) => 'rich_text' in v ? txt(cur?.[k]?.rich_text) === (v.rich_text[0]?.text.content ?? '') : ('number' in v ? cur?.[k]?.number ?? null : cur?.[k]?.select?.name ?? null) === ('number' in v ? v.number : v.select?.name ?? null));
 // Writes a loadPlan() result to Notion (holdings table, summary, dashboard; the daily snapshot is its own alarm run). extra = notes appended to 메시지.
 // noRowOps: the post-execute refresh does no creates/archives/write-backs (subrequest budget); cron, [지금 갱신] and the preview refreshes do.
-async function writePlan(env, L, extra = [], noRowOps = false) {
-  const { cash, purchase, rows, c, budget } = L, notes = [...L.notes, ...extra];
+// noX: rows held only in extra accounts are not written (post-execute refresh and previews: budget; the next cron does it).
+async function writePlan(env, L, extra = [], noRowOps = false, noX = false) {
+  const { cash, purchase, rows, c, budget } = L, notes = [...L.notes, ...extra], cashA = L.cashAll, purchaseA = L.purchaseAll;
   const spent = c.rows.reduce((a, r) => a + r.buyAmt, 0), perfP = env.KIS_CACHE.get('perf').catch(() => null); // read alongside the row writes
 
   let ops = 0, deferred = 0; // creates/archives/portfolio write-backs are capped per run (MAX_ROWOPS); hold PATCHes are not
   const can = () => noRowOps ? false : ops < MAX_ROWOPS ? (ops++, true) : (deferred++, false);
   for (let i = 0; i < rows.length; i++) {
     if (c.dups[i]) continue; // a repeated code shares the first row's hold row: never write its nulls over it
+    if (rows[i].noWrite || (rows[i].xonly && noX)) continue;
     const r = rows[i], o = c.rows[i], h = r.hold, props = {
-      '현재 비중': num(o.weight), '차이(%p)': num(o.diffPp), '현재가': num(r.price), '보유 수량': num(r.price == null ? null : r.qty),
+      '현재 비중': num(o.weight), '차이(%p)': num(o.diffPp), '현재가': num(r.price), '보유 수량': num(r.price == null ? null : r.qtyAll ?? r.qty),
       '평가액': num(o.eval), '수익률': num(r.pnl), '매수 주수': num(o.buyQty), '매수 금액': num(o.buyAmt),
       '상태': { select: o.status ? { name: o.status } : null }, '목표 비중': num(r.blank ? null : r.target),
+      ...(L.acctCol && { '계좌': rt([...r.accts].join(', ')) }),
     }, ident = { '종목명': { title: r.name ? [{ text: { content: r.name.slice(0, 1900) } }] : [] }, '종목코드': rt(r.code) };
     if (r.filled && r.pf && can()) await notion(env, 'PATCH', `/pages/${r.pf}`, { properties: { '종목코드': ident['종목코드'] } }); // code found by name goes back to the portfolio row
     if (!h) { if (r.code && r.price != null && !L.partial && can()) await upsert(env, HOLD_DS, [], { ...props, ...ident }); continue; }
@@ -239,16 +343,17 @@ async function writePlan(env, L, extra = [], noRowOps = false) {
       const n = fire ? await postComment(env, '리밸런싱 필요 — 목표 비중에서 벗어났어요') : null; if (n) notes.push(n);
     }
   } catch {}
+  // 매수 후 잔액 = the ISA's cash after its own spend (only the ISA buys); 예수금 and 투자금액 are combined
   await notion(env, 'PATCH', `/pages/${SUMMARY_PAGE}`, { properties: {
-    '총자산': num(c.total), '주식 평가액': num(c.stockEval), '예수금': num(cash), '판정': { select: { name: c.verdict } },
-    '투자금액': num(purchase), '수익률': num(purchase > 0 ? c.stockEval / purchase - 1 : null),
+    '총자산': num(c.total), '주식 평가액': num(c.stockEval), '예수금': num(cashA), '판정': { select: { name: c.verdict } },
+    '투자금액': num(purchaseA), '수익률': num(purchaseA > 0 ? c.stockEval / purchaseA - 1 : null),
     '매수 후 잔액': num(cash + budget - spent), '갱신 시각': { date: { start: new Date().toISOString() } }, '메시지': rt(notes.join(' / ')),
   } });
   let perf = null; // written by the last snapshot; no extra Notion queries per refresh
   try { perf = JSON.parse(await perfP); } catch {}
   try { // cosmetic: a failure here must not fail the refresh
     await notion(env, 'PATCH', `/blocks/${DASH_BLOCK}`, { callout: { rich_text:
-      dashText({ stockEval: c.stockEval, purchase, cash, total: c.total, verdict: c.verdict, now: new Date(), perf }) } });
+      dashText({ stockEval: c.stockEval, purchase: purchaseA, cash: cashA, total: c.total, verdict: c.verdict, now: new Date(), perf, accounts: L.accts, note: L.cfgNote }) } });
   } catch (e) { notes.push(`대시보드 갱신 실패: ${String(e.message).slice(0, 80)}`); }
   return { verdict: c.verdict, total: c.total, stockEval: c.stockEval, cash, budget, spent, notes: notes.length };
 }
@@ -294,11 +399,31 @@ async function snapshotRun(env) {
   let extra = '';
   try {
     const token = { v: await kisToken(env) }, bal = await kisBalance(env, token);
-    const stockEval = bal.holdings.reduce((a, h) => a + Number(h.prpr) * Number(h.hldg_qty), 0);
-    const r = await snapshot(env, token, { total: stockEval + bal.cash, stockEval, purchase: bal.purchase, cash: bal.cash });
-    if (r.warns.length) extra = '스냅샷 경고: ' + r.warns.join(', ');
+    const stockEval = bal.holdings.reduce((a, h) => a + Number(h.prpr) * Number(h.hldg_qty), 0), cfg = acctCfg(env);
+    const ext = cfg.accts.length || cfg.error ? await snapExtras(env, cfg) : null; // extra accounts: one KV read
+    if (ext?.skip) extra = ext.skip;
+    else {
+      const S = ext ? { stockEval: stockEval + ext.stockEval, purchase: bal.purchase + ext.purchase, cash: bal.cash + ext.cash } : { stockEval, purchase: bal.purchase, cash: bal.cash };
+      const r = await snapshot(env, token, { total: S.stockEval + S.cash, ...S }, ext);
+      if (r.warns.length) extra = '스냅샷 경고: ' + r.warns.join(', ');
+    }
   } catch (e) { extra = '스냅샷 실패: ' + errMsg(e, 150); }
   if (extra) await appendMsg(env, extra);
+}
+// Extra accounts for the snapshot: their last stored balances (stale ones are used with a warning, never as zero). skip = no day is written (the store could not be read: the account list would be wrong).
+// An account never fetched is left out (비고 note) and counts as inflow once it has a balance. A bad ACCOUNTS secret = no extras (+ note): accounts the previous day included then leave as a flow (see snapshot()).
+async function snapExtras(env, cfg) {
+  const out = { items: [], warns: [], notes: [], stockEval: 0, purchase: 0, cash: 0 }; // warns go to 비고 and 메시지; notes to 비고 only (a 메시지 append costs 2 subrequests, so no every-day messages)
+  if (!cfg.accts.length) { out.notes.push(cfg.error + ': 추가 계좌 제외'); return out; }
+  const v = extrasView(cfg, await readAcct(env), Date.now());
+  if (v.fail) return { skip: `스냅샷 건너뜀: 추가 계좌 잔고를 읽지 못함 (KV: ${v.fail})` };
+  if (v.missing.length) out.notes.push(`계좌 ${v.missing.join(', ')} 잔고 미조회: 합산 없이 기록 (첫 잔고는 순유입으로 처리)`);
+  for (const x of v.X) {
+    const ev = x.total - x.bal.cash;
+    out.items.push({ name: x.name, p: x.bal.purchase, c: x.bal.cash, t: x.total }); out.stockEval += ev; out.purchase += x.bal.purchase; out.cash += x.bal.cash;
+    if (x.stale) out.warns.push(`계좌 ${x.name} 조회 실패 ${hhmm(x.at)} 기준 값 사용`);
+  }
+  return out;
 }
 // Appends one line to the summary page's 메시지 (best effort, never throws).
 async function appendMsg(env, extra) {
@@ -310,8 +435,10 @@ async function appendMsg(env, extra) {
 // Asks the guard for a snapshot alarm in ~3s (its own invocation / subrequest budget). A failed reservation shows up in 메시지.
 const armSnap = env => guardCall(env, '/arm', '', '&ms=3000&kind=snap').catch(e => appendMsg(env, `스냅샷 예약 실패: ${errMsg(e, 60)}`));
 
-async function snapshot(env, token, { total, stockEval, purchase, cash }) {
+async function snapshot(env, token, { total, stockEval, purchase, cash }, ext = null) {
   const today = kstDate(), warns = [];
+  const bikoOnly = ext ? [...ext.notes] : [];
+  if (ext) warns.push(...ext.warns);
   const kospi = await indexLevel(env, token, 'kr', '0001', today);
   if (kospi.date !== d8(today)) return { skipped: 'holiday', warns }; // KOSPI did not trade today
   const lv = { '코스피': kospi.level };
@@ -352,7 +479,19 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
     const me = (await holiday(env, token, ymd)).me;
     monthEnd = me === 'T'; if (me === 'U') warns.push('월말 여부 확인 불가, 아님으로 기록');
   } catch (e) { warns.push(`월말 확인 실패(${em(e)}), 아님으로 기록`); }
-  const m = snapshotMath({ total, stockEval, purchase, cash, realized, prev: pv && {
+  // extra accounts: KV flows.a = {day: {name: [purchase, cash, total]}} (the last few snapshot days) tells which accounts the previous row included. An account new since then (or gone since then)
+  // is a flow of its whole balance, not a return: flowAdj adds its unrealized P/L on top of the purchase+cash change already in the combined figures.
+  let flowAdj = 0;
+  // The same read serves the XIRR step below (xirrToday gets it as h). With extra accounts configured an unreadable store means no snapshot (a wrong account list would distort the return); without them it is treated as empty, as before.
+  let h0 = null; try { h0 = JSON.parse(await env.KIS_CACHE.get('flows')); } catch (e) { if (ext && !(e instanceof SyntaxError)) throw e; }
+  const pvDay = pv ? (pv.properties['일자'].date?.start || '').slice(0, 10) : null, was = pvDay && h0?.a && Object.hasOwn(h0.a, pvDay) ? h0.a[pvDay] : null, aToday = dict((ext?.items ?? []).map(i => [i.name, [i.p, i.c, i.t]])), gone = [];
+  if (pv && !was && /합산 계좌/.test(txt(pv.properties['비고']?.rich_text))) warns.push('이전 기록의 계좌 구성 확인 불가(KV flows.a 없음): 순유입이 부정확할 수 있음');
+  for (const [n, [p0, c0, t0]] of Object.entries(aToday)) if (!was || !Object.hasOwn(was, n)) flowAdj += t0 - p0 - c0; // new account
+  for (const [n, [p0, c0, t0]] of Object.entries(was || {})) if (!Object.hasOwn(aToday, n)) { flowAdj -= t0 - p0 - c0; gone.push(n); } // removed account: unset / [] / invalid ACCOUNTS all end here
+  if (gone.length) bikoOnly.push(`계좌 ${gone.join(', ')} 제외됨: 잔고 전체를 순유입으로 처리`);
+  if (ext?.items.length) bikoOnly.push(`합산 계좌 ${ext.items.map(i => i.name).join(', ')}: 실현손익 미반영(순유입=매입금액+예수금 증감)`);
+  const aStore = ext || h0?.a ? aToday : undefined; // flows.a is written only once extra accounts were ever involved: without them flows stays as it was
+  const m = snapshotMath({ total, stockEval, purchase, cash, realized, flowAdj, prev: pv && {
     total: getNum(pv, '총자산'), purchase: getNum(pv, '매입금액'), cash: getNum(pv, '예수금'), cum: getNum(pv, '누적 수익률') } });
   // index baseline = first recorded row's level; if today's row is itself the first, baseline is today (cum 0)
   const exToday = todayQ.results[0]; // rerun: a failed fetch keeps the value already stored today
@@ -380,7 +519,7 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
     '평가손익': num(m.pnl), '손익률': num(m.pnlRate), '순유입': num(m.flow), '일간 수익률': num(m.daily), '누적 수익률': num(m.cum),
     '코스피': num(lv['코스피']), '코스닥': num(lv['코스닥']), 'S&P500 ETF': num(lv['S&P500']), '나스닥 ETF': num(lv['나스닥']),
     '실현손익 누계': num(pcum.realizedCum), '누적 손익': num(pcum.totalPnl), '월말': { checkbox: monthEnd }, '원금': num(prin),
-    '비고': rt([!pv ? '첫 기록' : m.fallback ? '순유입=매입금액+예수금 증감(실현손익 미반영)' : '순유입=매입금액+예수금 증감-실현손익', ...warns].join(' / ')),
+    '비고': rt([!pv ? '첫 기록' : m.fallback ? '순유입=매입금액+예수금 증감(실현손익 미반영)' : '순유입=매입금액+예수금 증감-실현손익', ...warns, ...bikoOnly].join(' / ')),
   };
   await upsert(env, DAILY_DS, todayQ.results, props);
   const cmpQ = await notion(env, 'POST', `/data_sources/${CMP_DS}/query`, { page_size: 20, filter: { property: '일자', date: { equals: today } } });
@@ -399,7 +538,11 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
   } catch (e) { warns.push(`자산 기록 실패(${em(e)})`); }
   const firstDate = first ? (first.properties['일자'].date?.start || today).slice(0, 10) : today;
   let xr = null; // money-weighted annual rate; any failure leaves it null (line omitted)
-  try { xr = await xirrToday(env, { first, firstDate, today, total, flow: pv ? m.flow : null, q, prevDate: pv ? (pv.properties['일자'].date?.start || '').slice(0, 10) : null, warns }); } catch (e) { warns.push(`XIRR 계산 실패(${em(e)})`); }
+  try { xr = await xirrToday(env, { first, firstDate, today, total, flow: pv ? m.flow : null, q, prevDate: pv ? (pv.properties['일자'].date?.start || '').slice(0, 10) : null, warns, h: h0, ...(aStore && { a: aStore }) }); }
+  catch (e) {
+    warns.push(`XIRR 계산 실패(${em(e)})`);
+    if (aStore) try { await env.KIS_CACHE.put('flows', JSON.stringify({ ...h0, a: keepDays({ ...h0?.a, [today]: aStore }) })); } catch {} // the account list of this day must survive a failed XIRR step
+  }
   try { await env.KIS_CACHE.put('perf', JSON.stringify({ cum: m.cum, firstDate, lastDate: today, xirr: xr, ...(pf && { mdd: pf.mdd, mddDate: pf.mddDate, vol: pf.vol, n: pf.n }) })); }
   catch (e) { warns.push(`연평균 저장 실패(${em(e)})`); }
   try { // monthly rows: current month always, previous month only while its stored rows are missing or not 확정
@@ -423,9 +566,11 @@ async function snapshot(env, token, { total, stockEval, purchase, cash }) {
 // XIRR cash-flow history lives in KV 'flows' = {d0, t0, f: {date: net inflow}} (one get + one put per snapshot, nothing on refresh;
 // the result goes into KV 'perf'). Missing/stale (d0 != first row date) -> rebuilt once from the daily DB, up to FLOW_PAGES x 100 rows.
 const FLOW_PAGES = 10;
-async function xirrToday(env, { first, firstDate, today, total, flow, q, prevDate, warns }) {
-  let h = null;
-  try { h = JSON.parse(await env.KIS_CACHE.get('flows')); } catch {}
+const keepDays = a => Object.fromEntries(Object.entries(a).sort(([x], [y]) => (x < y ? -1 : 1)).slice(-5)); // flows.a: the last 5 snapshot days
+async function xirrToday(env, { first, firstDate, today, total, flow, q, prevDate, warns, h: h0, a }) { // h0/a: extra accounts: the flows state already read, and today's account list to store in it
+  let h = h0 ?? null;
+  if (h0 === undefined) try { h = JSON.parse(await env.KIS_CACHE.get('flows')); } catch {}
+  const prevA = h?.a;
   // h.last = latest day written: a day whose snapshot died before this step leaves h.last behind the previous DB row -> rebuild
   if (!h || h.d0 !== firstDate || !h.f || typeof h.f !== 'object' || (h.last !== today && h.last !== prevDate)) {
     h = { d0: firstDate, t0: first ? getNum(first, '총자산') : total, f: {} };
@@ -439,6 +584,7 @@ async function xirrToday(env, { first, firstDate, today, total, flow, q, prevDat
   }
   if (today > firstDate) h.f[today] = flow;
   h.last = today;
+  if (a) h.a = keepDays({ ...prevA, [today]: a });
   const x = flowXirr(h, { date: today, total });
   try { await env.KIS_CACHE.put('flows', JSON.stringify(h)); } catch (e) { warns.push(`XIRR 기록 저장 실패(${em(e)})`); }
   return x;
@@ -558,7 +704,7 @@ async function findCallout(env) {
       if (calls++ >= 15) throw new Error('주문 미리보기 콜아웃을 찾지 못함 (조회 한도)');
       const j = await notion(env, 'GET', `/blocks/${id}/children?page_size=100${cur ? '&start_cursor=' + cur : ''}`);
       for (const b of j.results || []) {
-        if (b.type === 'callout' && /^(주문 미리보기|리밸런싱 (미리보기|\d단계))/.test(txt(b.callout?.rich_text))) return b.id;
+        if (b.type === 'callout' && ORDER_CARD.test(txt(b.callout?.rich_text))) return b.id;
         if (b.has_children && d < 3) q.push({ id: b.id, d: d + 1 });
       }
       if (!j.has_more) break;
@@ -594,7 +740,7 @@ async function preflight(env, token, now) {
 // Page comment on the Invest page that mentions the user (Notion notification). Needs the integration's comment capability (unverified live).
 // At most one attempt per kind per KST day (KV key, set BEFORE the POST so a failing comment is not retried every 5 min). Never throws: returns a note on failure, else null.
 async function postComment(env, text) {
-  try { await notion(env, 'POST', '/comments', { parent: { page_id: INVEST_PAGE }, rich_text: [{ type: 'mention', mention: { user: { id: NOTIFY_USER } } }, { type: 'text', text: { content: ' ' + text } }] }); return null; }
+  try { await notion(env, 'POST', '/comments', { parent: { page_id: INVEST_PAGE }, rich_text: [...(NOTIFY_USER ? [{ type: 'mention', mention: { user: { id: NOTIFY_USER } } }] : []), { type: 'text', text: { content: (NOTIFY_USER ? ' ' : '') + text } }] }); return null; } // NOTIFY_USER '' = no mention (setup without the user-read capability)
   catch (e) { return `알림 코멘트 실패 (${errMsg(e, 60)})`; }
 }
 async function notify(env, kind, now, text) {
@@ -972,8 +1118,19 @@ async function previewBase(env, now) {
   return { info, L };
 }
 const BIG_BOARD = 10; // rows (portfolio + other holdings) above which a preview skips its table refresh: 15 rows measured 47-49 subrequests, the 5-minute cron refreshes anyway
-const rowsNote = L => (L.rows.length > BIG_BOARD ? `종목이 ${L.rows.length}개라 표 갱신은 5분 주기 갱신에서 반영합니다` : null); // shown on the card, never silently
-const refreshOf = (env, L) => (L.rows.length > BIG_BOARD ? Promise.resolve('skipped') : writePlan(env, L).then(() => 'ok', () => 'failed')); // same plan as the preview: one KIS fetch
+const nRows = L => L.rows.filter(r => !r.xonly).length; // rows held only in extra accounts are not written by a preview refresh
+const rowsNote = L => (nRows(L) > BIG_BOARD ? `종목이 ${nRows(L)}개라 표 갱신은 5분 주기 갱신에서 반영합니다` : null); // shown on the card, never silently
+const refreshOf = (env, L) => (nRows(L) > BIG_BOARD ? Promise.resolve('skipped') : writePlan(env, L, [], false, true).then(() => 'ok', () => 'failed')); // same plan as the preview: one KIS fetch
+// With extra accounts: after the planned ISA trades, every row still outside tolerance is listed with the account(s) holding it (the ISA cannot trade those: view-only accounts or not enough cash). trades = [{code, qty, price, side}].
+const gapNotes = (L, trades) => {
+  if (!L.accts.length || !(L.c.base > 0)) return [];
+  const adj = new Map(); for (const t of trades) adj.set(t.code, (adj.get(t.code) || 0) + (t.side === 'sell' ? -1 : 1) * t.qty * t.price);
+  return L.rows.flatMap((r, i) => {
+    const o = L.c.rows[i]; if (o.eval == null || L.c.dups[i]) return [];
+    const gap = ((o.eval + (adj.get(r.code) || 0)) / L.c.base - r.target) * 100;
+    return Math.abs(gap) > L.tolPp + 1e-9 ? [`${(r.accts.size ? [...r.accts] : [L.accts[0].name]).join('·')}에서 조정 필요: ${r.name} ${gap > 0 ? '+' : '-'}${Math.abs(gap).toFixed(1)}%p`] : [];
+  });
+};
 
 export async function orderPreview(env, now = new Date()) {
   try {
@@ -981,6 +1138,7 @@ export async function orderPreview(env, now = new Date()) {
     const { info, L } = B, open = info ? openOrders(info.tr.orders, info.rows).filter(o => o.side === 'buy') : [], { ob, obAmt } = openMaps(open);
     const keep = Math.max(0, L.keep), skipped = [], items = [], notes = [], { kept: picks, dropped } = capOrders(pickItem({ rows: L.rows, c: L.c }));
     if (dropped) notes.push(`나머지 ${dropped}종목은 이번 주문 후 미리보기를 다시 (한 번에 ${MAX_LEGS}종목까지)`); // shown on the card, never silently dropped
+    notes.push(...L.xv.notes);
     let cash = null; // buying power (매수가능조회), read once at the first limit price: it is the account's cash, the same for every code (one read per item would not fit 8 items in the budget)
     for (const p0 of picks) {
       const p = { ...p0, qty: p0.qty - (ob[p0.code] || 0) }; // shares already on order (open buys) are not bought again
@@ -992,6 +1150,7 @@ export async function orderPreview(env, now = new Date()) {
       if (n <= 0) skipped.push(`${p.name} 한도(매수가능-유지액-진행 중 매수) 초과, 제외`);
       else { if (n < p.qty) notes.push(`${p.name} 한도로 ${p.qty}주→${n}주`); items.push({ code: p.code, name: p.name, qty: n, price: lp }); }
     }
+    notes.push(...gapNotes(L, items.map(i => ({ ...i, side: 'buy' }))));
     if (!items.length) {
       await env.KIS_CACHE.delete('order:preview'); // nothing to confirm: drop any older preview
       const why = [...(skipped.length ? skipped : ['살 수 있는 종목 없음']), ...notes]; 
@@ -1033,7 +1192,7 @@ export async function rebalPreview(env, now = new Date()) {
     const avail = L.cash - keep - obAmt, args = { rows: L.rows, c: L.c, tolPp: L.tolPp, open: { sell: os, buy: ob } };
     const plan = rebalPlan({ ...args, avail });
     const verdict = plan.noAction ? (open.length ? '조정 불필요(진행 중 주문 반영)' : plan.subShare ? '조정 불필요(1주 미만 차이)' : '조정 불필요(허용 오차 이내)')
-      : plan.buysOnly ? '매수만으로 해소 가능' : plan.sells.length ? `매도 필요 (부족 ${won(plan.shortfall)})` : `현금 부족 (부족 ${won(plan.shortfall)})`;
+      : plan.buysOnly ? '매수만으로 해소 가능' : plan.sells.length ? `매도 필요 (부족 ${won(plan.shortfall)})` : plan.stuck.length && !(plan.shortfall > 0) ? 'ISA 주문으로 해소 불가한 차이 있음 (다른 계좌 조정 필요)' : `현금 부족 (부족 ${won(plan.shortfall)})`;
     const buyItems = async list => { // limit price (+1 tick) per planned buy; with psbl check when buying now
       const out = [];
       for (const p of list) { const q = await L.quote(p.code), lp = limitPrice(q.price, q.tick);
@@ -1059,6 +1218,7 @@ export async function rebalPreview(env, now = new Date()) {
       }
     }
     const openLines = open.map(o => `진행 중 ${o.side === 'sell' ? '매도' : '매수'} ${o.name} ${o.rem}주`);
+    notes.push(...L.xv.notes, ...gapNotes(L, [...items, ...buys]));
     if (!items.length) {
       await env.KIS_CACHE.delete('order:preview');
       const why = [...(skipped.length ? skipped : [plan.noAction ? '조정할 종목 없음' : '조정할 수 있는 종목 없음']), ...notes];
@@ -1166,17 +1326,19 @@ export default {
     if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
     if (!(await authorized(req, env))) return new Response('unauthorized', { status: 401 });
     const u = new URL(req.url);
-    if (u.pathname === '/order/preview') return orderPreview(env);
-    if (u.pathname === '/rebal/preview') return rebalPreview(env);
-    if (u.pathname === '/order/execute') return orderExecute(env, new Date(), () => new Date(), ctx);
-    if (u.pathname === '/order/execute-market') return orderExecute(env, new Date(), () => new Date(), ctx, true);
-    if (u.pathname !== '/') return new Response('not found', { status: 404 });
+    if (u.pathname === ROUTES.preview) return orderPreview(env);
+    if (u.pathname === ROUTES.rebal) return rebalPreview(env);
+    if (u.pathname === ROUTES.execute) return orderExecute(env, new Date(), () => new Date(), ctx);
+    if (u.pathname === ROUTES.market) return orderExecute(env, new Date(), () => new Date(), ctx, true);
+    if (u.pathname !== ROUTES.refresh) return new Response('not found', { status: 404 });
     const res = await guarded(env);
     if (u.searchParams.get('snapshot') === '1') await armSnap(env); // test path, behind the secret: same as the cron (snapshot in its own alarm)
     return res;
   },
   // cron (wrangler.toml): weekdays every 5 min over KST market hours
+  // second cron (minutes = 1 mod 5): the extra accounts' balances, an invocation of its own (no holiday check: a skipped run would make the balances look stale)
   async scheduled(event, env, ctx) {
+    if (isExtrasSlot(event.scheduledTime)) { ctx.waitUntil(extrasRun(env)); return; }
     const t = new Date(event.scheduledTime); // UTC 06:30 and 06:45 (KST 15:30/15:45) also snapshot; the later run overwrites (idempotent)
     ctx.waitUntil((async () => {
       const token = await kisToken(env).then(v => ({ v }), () => null); // one lookup shared by the open-day check and the run (null: run reports the failure)

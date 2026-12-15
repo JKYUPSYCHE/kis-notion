@@ -9,3 +9,5 @@ export const ASSET_DS = '00000000-0000-0000-0000-000000000007';
 export const MONTH_DS = '00000000-0000-0000-0000-000000000008'; // 월별 기록: 3 rows per month (월간 TWR / 순납입액 / 투자 손익)
 export const INVEST_PAGE = '00000000-0000-0000-0000-000000000009';
 export const NOTIFY_USER = '00000000-0000-0000-0000-000000000010';
+// Extra accounts (연금저축 / IRP) are not configured in this file: they carry keys and account numbers. Set the ACCOUNTS secret (README > 설정, wrangler.toml).
+// New Notion columns to create first: PORT_DS "포함 종목코드" (text), HOLD_DS "계좌" (text).

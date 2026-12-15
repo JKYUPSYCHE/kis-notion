@@ -2,21 +2,22 @@
 // rows: [{target, price|null, qty}]  (price null => row skipped)
 // cash: deposit (spendable). budget: extra money not yet deposited (won, usually 0).
 const MAX_STEPS = 10000; // shortcut: greedy is one share per step; huge budgets stop here (reported as truncated), upgrade to water-filling if needed
-export function compute({ rows, cash = 0, budget = 0, keep = 0, tolPp = 5 }) {
-  const bad = [['cash', cash], ['budget', budget], ['keep', keep], ['tolPp', tolPp]].find(([, v]) => !Number.isFinite(v));
+// cashExtra = deposits of view-only accounts (counted in total only, never spendable). row.extra = eval held outside the ISA ticker (other accounts / included codes), counted in the row's weight.
+export function compute({ rows, cash = 0, budget = 0, keep = 0, tolPp = 5, cashExtra = 0 }) {
+  const bad = [['cash', cash], ['budget', budget], ['keep', keep], ['tolPp', tolPp], ['cashExtra', cashExtra]].find(([, v]) => !Number.isFinite(v));
   if (bad) throw new Error(`invalid number: ${bad[0]}`);
   const seen = new Set();
   rows = rows.map(r => { // a repeated code is skipped so the holding is not counted twice
     const dup = r.code != null && r.code !== '' && seen.has(r.code);
     if (r.code) seen.add(r.code);
-    return dup ? { ...r, price: null, dup: true } : r;
+    return dup ? { ...r, price: null, dup: true, extra: 0 } : r;
   });
   rows.forEach((r, i) => {
-    if (!Number.isFinite(r.target) || !Number.isFinite(r.qty) || (r.price != null && !Number.isFinite(r.price))) throw new Error(`invalid number: row ${i}`);
+    if (!Number.isFinite(r.target) || !Number.isFinite(r.qty) || (r.price != null && !Number.isFinite(r.price)) || (r.extra != null && !Number.isFinite(r.extra))) throw new Error(`invalid number: row ${i}`);
   });
-  const rowEval = rows.map(r => (r.price == null ? 0 : r.price * r.qty));
+  const rowEval = rows.map(r => (r.price == null ? 0 : r.price * r.qty) + (r.extra ?? 0)); // what is held elsewhere counts even when the ISA ticker has no price (order paths refuse such a row separately)
   const stockEval = rowEval.reduce((a, b) => a + b, 0);
-  const total = stockEval + cash;
+  const total = stockEval + cash + cashExtra;
   const out = rows.map((r, i) => {
     if (r.price == null) return { eval: null, weight: null, diffPp: null, status: null, buyQty: 0, buyAmt: 0 };
     const weight = stockEval > 0 ? rowEval[i] / stockEval : 0; // weights over invested money only (cash excluded)
@@ -49,13 +50,15 @@ export function compute({ rows, cash = 0, budget = 0, keep = 0, tolPp = 5 }) {
 // buy-day fees show up as negative realized P/L, so subtracting it also cancels them).
 // shortcut: dividends, distributions and interest still count as flow (KIS has no deposit/withdrawal history for domestic stock).
 // realized = null means the fetch failed: fall back to the plain delta estimate and report fallback:true.
-export function snapshotMath({ total, stockEval, purchase, cash, prev, realized = null }) {
+// flowAdj: accounts that entered (+ their unrealized P/L) or left (- theirs) since prev: their whole balance is a flow, not a return.
+export function snapshotMath({ total, stockEval, purchase, cash, prev, realized = null, flowAdj = 0 }) {
   for (const [k, v] of Object.entries({ total, stockEval, purchase, cash })) if (!Number.isFinite(v)) throw new Error(`invalid number: ${k}`);
   const pnl = stockEval - purchase, pnlRate = purchase > 0 ? pnl / purchase : null;
   if (realized != null && !Number.isFinite(realized)) throw new Error('invalid number: realized');
+  if (!Number.isFinite(flowAdj)) throw new Error('invalid number: flowAdj');
   if (!prev) return { flow: 0, daily: 0, cum: 0, pnl, pnlRate, fallback: false };
   for (const [k, v] of Object.entries(prev)) if (!Number.isFinite(v)) throw new Error(`invalid number: prev.${k}`);
-  const flow = purchase + cash - (prev.purchase + prev.cash) - (realized ?? 0);
+  const flow = purchase + cash - (prev.purchase + prev.cash) - (realized ?? 0) + flowAdj;
   // prev total <= 0: return cannot be measured, treat the day as 0 instead of dividing
   const daily = prev.total > 0 ? (total - flow) / prev.total - 1 : 0;
   // daily <= -1 would zero the cumulative chain for good; refuse so the snapshot fails visibly instead
@@ -289,7 +292,7 @@ export const orderTotal = items => items.reduce((a, i) => a + i.qty * i.price, 0
 export function rebalPlan({ rows, c, avail, tolPp, open = {} }) {
   if (![avail, tolPp].every(Number.isFinite)) throw new Error('invalid number: rebal');
   const os = open.sell || {}, ob = open.buy || {};
-  const sells = [], want = [], adj = new Map(), skip = new Set(); let subShare = false;
+  const sells = [], want = [], stuck = [], adj = new Map(), skip = new Set(); let subShare = false;
   rows.forEach((r, i) => {
     const o = c.rows[i];
     if (!o || c.dups[i] || !CODE_RE.test(r.code) || !(r.price > 0)) return;
@@ -298,6 +301,7 @@ export function rebalPlan({ rows, c, avail, tolPp, open = {} }) {
     const gap = r.target * c.base - o.eval; // won; > 0 underweight (base = invested total after spending avail)
     const q = Math.floor(Math.abs(gap) / r.price), base = { i, code: r.code, name: r.name, price: r.price };
     if (q === 0) { subShare = true; skip.add(i); return; }
+    if (gap < 0 && !(r.qty > 0)) { stuck.push({ code: r.code, name: r.name }); return; } // overweight held outside the ISA only: nothing to sell here. Stays outside tolerance (not noAction / buysOnly); the preview lists it as a remaining gap. Impossible without extra holdings
     // direction from the gap vs base, not from status: a row over target by weight can still be under target once the spendable cash is invested
     if (gap < 0) { const n = Math.min(q, r.qty) - (os[r.code] || 0); if (n > 0) sells.push({ ...base, qty: n, gap }); }
     else { const n = q - (ob[r.code] || 0); if (n > 0) want.push({ ...base, qty: n, gap }); }
@@ -310,7 +314,7 @@ export function rebalPlan({ rows, c, avail, tolPp, open = {} }) {
     return !(c.base > 0) || Math.abs((o.eval + (adj.get(i) || 0) + (got.get(i) || 0)) / c.base - r.target) * 100 <= tolPp + 1e-9; }); // base 0: nothing invested, nothing to judge
   const strip = ({ i, gap, ...x }) => x;
   return { sells: sells.map(strip), buys: buys.map(strip), buysOnly: !sells.length && within, shortfall: Math.max(0, fullCost - Math.max(0, avail)),
-    noAction: !sells.length && !buys.length && within, subShare };
+    noAction: !sells.length && !buys.length && within, subShare, stuck };
 }
 
 // Sell-side re-check at execute time. held {code: qty} from a fresh balance, prices {code: current}. Skips on short holding or a price
@@ -368,3 +372,64 @@ export function matchOrderRows(o, rows, taken = new Set()) {
   return rows.filter(r => r.pdno === o.code && r.sll_buy_dvsn_cd === side && Number(r.ord_qty) === o.qty && r.odno && !taken.has(normOdno(r.odno))
     && (!o.hms || !r.ord_tmd || String(r.ord_tmd) >= o.hms));
 }
+
+// ---- extra view-only accounts (phase 1 multi-account) ----
+export const ACCT_TYPES = { pension: '연금저축', irp: 'IRP' }; // balance API per type: pension = TTTC8434R (same as the ISA), irp = TTTC2208R (mapIrp)
+export const MAX_ACCTS = 3;
+export const ACCT_STALE_MS = 10 * 60e3; // a last-good balance older than this (inside the cron window) counts as stale
+export const ORDER_MAX_AGE_MS = 60 * 60e3; // previews refuse when an extra account's last-good balance is older than this
+// KST weekday 09:10-16:00: while the 5-minute crons run (09:00-15:55). Outside it age alone is not "stale" (nothing refreshes then); a failed fetch always is.
+export const cronWindow = now => weekdayWin(now, 550, 960);
+// ACCOUNTS secret (JSON array) -> {accts, error?}. Any problem = every extra account ignored + ONE error line that names the entry and the reason, never a value.
+// isa = {name, cano, prdt}: the ISA's own identity (names and account numbers must not repeat). Account identity = cano + prdt (one customer's accounts share the 8-digit cano).
+const CTRL = /[\u0000-\u001f\u007f-\u009f]/, RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+export function parseAccounts(raw, isa = {}) {
+  const none = { accts: [] }, fail = error => ({ accts: [], error: 'ACCOUNTS ' + error });
+  if (raw == null || String(raw).trim() === '') return none;
+  let a; try { a = JSON.parse(raw); } catch { return fail('JSON 형식 오류'); } // the parser's own message quotes the text: not shown
+  if (!Array.isArray(a)) return fail('배열이 아님');
+  if (!a.length) return none;
+  if (a.length > MAX_ACCTS) return fail(`${a.length}개 (최대 ${MAX_ACCTS}개)`);
+  const low = s => String(s).toLowerCase(), names = new Set(['isa', low(isa.name ?? '')]), ids = new Map(isa.cano ? [[`${isa.cano}-${isa.prdt}`, 'ISA']] : []), accts = [];
+  for (const [i, e] of a.entries()) {
+    const nm = typeof e?.name === 'string' ? e.name.trim() : '', tag = `#${i + 1}${nm && nm.length <= 20 && !CTRL.test(nm) ? ` ${nm}` : ''}`; // names are trimmed; shown in errors only when plain
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return fail(`${tag}: 객체가 아님`);
+    for (const f of ['name', 'type', 'app', 'secret', 'cano', 'prdt']) if (typeof e[f] !== 'string' || !e[f].trim()) return fail(`${tag}: ${f} 없음 (문자열)`);
+    if (!ACCT_TYPES[e.type]) return fail(`${tag}: type 알 수 없음 (${Object.keys(ACCT_TYPES).join('|')})`);
+    if (nm.length > 20) return fail(`${tag}: name 20자 초과`);
+    if (CTRL.test(nm) || RESERVED.has(nm)) return fail(`${tag}: name 사용 불가 (제어문자 또는 예약어)`);
+    if (!/^\d{8}$/.test(e.cano)) return fail(`${tag}: cano 형식 오류 (숫자 8자리)`);
+    if (!/^\d{2}$/.test(e.prdt)) return fail(`${tag}: prdt 형식 오류 (숫자 2자리)`);
+    if (names.has(low(nm))) return fail(`${tag}: name 중복 (ISA와 다른 계좌 이름도 겹치면 안 됨)`);
+    const id = `${e.cano}-${e.prdt}`;
+    if (ids.has(id)) return fail(`${tag}: 계좌 중복 (${ids.get(id)}와 같은 cano+prdt)`);
+    names.add(low(nm)); ids.set(id, nm);
+    accts.push({ name: nm, type: e.type, label: ACCT_TYPES[e.type], APP: e.app, APP_SECRET: e.secret, CANO: e.cano, ACNT_PRDT_CD: e.prdt });
+  }
+  return { accts };
+}
+// Stored record of one account {ok: {at, cash, purchase, holdings}|null, err: {at, msg}|null} -> {have, at, failed, stale}.
+// failed = the latest attempt failed (the balance is then the last good one); stale = failed, or old while the crons should be refreshing it.
+export function acctState(rec, now) {
+  const ok = rec?.ok, have = !!ok && Number.isFinite(ok.at) && Number.isFinite(ok.cash) && Number.isFinite(ok.purchase) && Array.isArray(ok.holdings);
+  const failed = have && !!rec.err && !(rec.err.at < ok.at), old = have && cronWindow(now) && now - ok.at > ACCT_STALE_MS;
+  return { have, at: have ? ok.at : null, failed, stale: failed || old };
+}
+// IRP balance (KIS 퇴직연금 잔고조회 TTTC2208R) -> {holdings, cash, purchase} in the same shape the pension accounts use.
+// shortcut: unverified live. The field names below (output1 pdno/prdt_name/hldg_qty/evlu_amt/pchs_amt/prpr, output2 dnca_tot_amt) are from the KIS API docs, never checked against a real IRP account.
+// Anything missing or non-numeric throws (the account then keeps its last good balance and the message says which field), never a guessed value. Upgrade: run once against the real account and fix the names here only.
+export function mapIrp(output1, output2) {
+  const o2 = Array.isArray(output2) ? output2[0] : output2, num = (v, f) => { const n = Number(v); if (v == null || v === '' || !Number.isFinite(n)) throw new Error(`IRP 응답 필드 확인 필요: ${f}`); return n; };
+  if (!Array.isArray(output1)) throw new Error('IRP 응답 필드 확인 필요: output1');
+  const cash = num(o2?.dnca_tot_amt, 'output2.dnca_tot_amt'), holdings = [];
+  for (const h of output1) {
+    const qty = num(h?.hldg_qty, 'hldg_qty'); if (qty === 0) continue;
+    if (typeof h.pdno !== 'string' || !h.pdno) throw new Error('IRP 응답 필드 확인 필요: pdno');
+    const evlu = num(h.evlu_amt, 'evlu_amt'), pchs = num(h.pchs_amt, 'pchs_amt'), p = Number(h.prpr);
+    holdings.push({ pdno: h.pdno, prdt_name: String(h.prdt_name || h.pdno), hldg_qty: qty, prpr: p > 0 ? p : qty > 0 ? evlu / qty : NaN, evlu_amt: evlu, pchs_amt: pchs });
+  }
+  if (holdings.some(h => !(h.prpr > 0))) throw new Error('IRP 응답 필드 확인 필요: prpr');
+  return { holdings, cash, purchase: holdings.reduce((a, h) => a + h.pchs_amt, 0) };
+}
+// 'A, b;c' -> ['A','B','C'] (포함 종목코드 cell)
+export const inclCodes = s => [...new Set(String(s || '').toUpperCase().split(/[\s,;]+/).filter(Boolean))];

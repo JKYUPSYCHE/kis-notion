@@ -356,8 +356,8 @@ console.log("snapshot tests OK");
       if (url.includes('/data_sources/') && m === 'POST') { // portfolio DS (the targets: st.pf overrides) vs worker-managed holdings DS (rows for every portfolio row unless st.hold is set)
         const pfl = st.pf ?? [['a', '00000A', st.ta === 'blank' ? null : st.ta ?? 0.5], ['b', '00000B', st.tb === 'blank' ? null : st.tb ?? 0.5], ...(st.more || [])];
         const P = (n, c) => ({ '종목명': { title: [{ plain_text: n }] }, '종목코드': { rich_text: c ? [{ plain_text: c }] : [] } });
-        if (!url.includes(PORT_DS)) return J({ has_more: !!st.holdMore, results: (st.hold ?? pfl.map(([n, c]) => [n, c])).map(([n, c]) => ({ id: 'pg' + c, properties: { ...P(n, c), ...(st.stored?.[c] || {}) } })) });
-        return J({ has_more: !!st.pfMore, results: pfl.map(([n, c, t]) => ({ id: 'pf' + (c || n), properties: { ...P(n, c), '목표 비중': { number: t } } })) });
+        if (!url.includes(PORT_DS)) return J({ has_more: !!st.holdMore, results: (st.hold ?? pfl.map(([n, c]) => [n, c])).map(([n, c]) => ({ id: 'pg' + c, properties: { ...P(n, c), ...(st.holdExtra || {}), ...(st.stored?.[c] || {}) } })) });
+        return J({ has_more: !!st.pfMore, results: pfl.map(([n, c, t, inc]) => ({ id: 'pf' + (c || n), properties: { ...P(n, c), '목표 비중': { number: t }, ...(inc !== undefined && { '포함 종목코드': { rich_text: [{ plain_text: inc }] } }) } })) });
       }
       if (url.endsWith('/v1/comments') && m === 'POST') { if (st.commentFail) return new Response('{"code":"restricted_resource"}', { status: 403 }); (st.comments ||= []).push(JSON.parse(init.body)); return J({ id: 'cm' }); }
       if (url.endsWith('/v1/pages') && m === 'POST') { (st.creates ||= []).push(JSON.parse(init.body)); return J({ id: 'new' + st.creates.length }); }
@@ -1298,12 +1298,13 @@ console.log("snapshot tests OK");
         const r = await ex(c.env, new Date(noon.getTime() + 60e3), c.ctx); assert.equal((await r.json()).ok, true); await c.drain();
         assert.equal(c.st.creates.length, 0); assert.deepEqual(archived(c.st), []); assert.ok(c.st.patches.some(p => p.url.includes('/pages/pg00000A')), 'row values still refreshed');
       }
+      let XHOOK = null; // extra-account scenarios: called with every EN() harness (see the extra accounts block)
       { // budget (Workers Free = 50): N portfolio rows, every hold row changing, 3 stale rows to archive, 2 sells + 2 buys
         const EN = (n, allHeld = true) => { const L = [...'ABCDEFGHIJKLMNOP'].slice(0, n), cd = l => '00000' + l, c = mk();
           Object.assign(c.st, { seq: true, psbl: '40000', psblM: '40000', cash: '6000',
             pf: L.map(l => [l.toLowerCase(), cd(l), 'ACD'.includes(l) ? 0.05 : 0.85 / (n - 3)]), hold: L.map(l => [l.toLowerCase(), cd(l)]),
             moreHold: [['C', 10, 600], ['D', 10, 400], ...(allHeld ? L.filter(l => !'ACD'.includes(l)).map(l => [l, 2, 500]) : [])].map(([l, q2, px]) => ({ pdno: cd(l), prdt_name: l.toLowerCase(), hldg_qty: String(q2), prpr: String(px), evlu_amt: String(q2 * px), pchs_amt: String(q2 * px), evlu_pfls_rt: '0' })) });
-          for (const l of L) c.st.quote[cd(l)] = { stck_prpr: { A: '1000', C: '600', D: '400' }[l] || '500', aspr_unit: l === 'A' ? '10' : '1' }; return c; };
+          for (const l of L) c.st.quote[cd(l)] = { stck_prpr: { A: '1000', C: '600', D: '400' }[l] || '500', aspr_unit: l === 'A' ? '10' : '1' }; XHOOK?.(c); return c; };
         const rowPatches = st => st.patches.filter(p => /\/pages\/pg00000[A-P]$/.test(p.url)).length, FIXED = W(10, 5);
         const fakeDate = fn => { const D0 = Date; globalThis.Date = class extends D0 { constructor(...a) { a.length ? super(...a) : super(FIXED); } static now() { return FIXED; } }; return fn().finally(() => { globalThis.Date = D0; }); };
         const buyRefresh = async (n, allHeld) => { // post-execute refresh after the 1 limit buy that still gets one (REFRESH_LEGS), verdict flips in it (comment + KV write)
@@ -1358,6 +1359,7 @@ console.log("snapshot tests OK");
               const pend = [], cron = await at(t, async () => { await w.scheduled({ scheduledTime: t }, k.env, { waitUntil: p => pend.push(p) }); await Promise.all(pend); });
               const armed = k.cnt.alarmAt; const fillAlarm = await at(t + 1000, () => k.env.ORDER_GUARD.g.alarm()), mid = k.cnt.alarmAt; if (t === SNAP) assert.ok(!dayRowOf(pages, t), 'the 1s alarm is the fill refresh, not the snapshot');
               const used = await at(t + 3000, () => k.env.ORDER_GUARD.g.alarm()); return { used, cron, fillAlarm, armed, mid }; };
+            o.pre?.(k); // extra accounts: installs its fake KIS on top
             try { const u = await run1(SNAP); return { k, pages, used: u.used, u, c, run1, at, restore: () => { globalThis.fetch = base; } }; } catch (e) { globalThis.fetch = base; throw e; }
           };
           const dayRow = pg => pg.find(p => p.ds === 'daily' && p.properties['일자'].date.start === '2026-12-02'), num = (p, key) => p.properties[key]?.number;
@@ -1465,6 +1467,256 @@ console.log("snapshot tests OK");
             assert.match(S(tx(null)), /\n\n포트폴리오 상태  정상 · 목표 비중 범위 안\n\n[^\n]* 갱신$/, 'no perf: no empty block'); assert.ok(!/NaN|undefined/.test(S(tx({ mdd: NaN, vol: Infinity, n: 'x' }))));
             const S2 = v => S(dashText({ stockEval: 1, purchase: 1, cash: 1, total: 2, verdict: v, now: new Date(), perf: null }));
             assert.match(S2('리밸런싱 필요'), /포트폴리오 상태  리밸런싱 필요 · 목표 비중 이탈\n/); assert.match(S2('오류'), /포트폴리오 상태  오류\n/);
+          }
+          { // ---- extra accounts (연금저축 / IRP, view-only): ACCOUNTS secret, asset classes, combined Overview/holdings/snapshot ----
+            const { parseAccounts, mapIrp, acctState, rebalPlan, ACCT_STALE_MS, ORDER_MAX_AGE_MS, kstDate } = await import('./src/compute.js'), { extrasRun } = await import('./src/index.js'), JS = JSON.stringify;
+            const reg = async (name, fn) => { if (!process.env.REG_PROBE) return fn(); try { await fn(); console.log('PROBE pass:', name); } catch (e) { console.log('PROBE FAIL:', name, '-', String(e.message).split('\n')[0].slice(0, 100)); } };
+            const P_ = 'APPKEY_P', I_ = 'APPKEY_I', Q_ = 'APPKEY_Q', near = (a, b, m, t = 1e-9) => assert.ok(Math.abs(a - b) <= t, `${m}: ${a} vs ${b}`);
+            const ACC = [{ name: '연금저축', type: 'pension', app: P_, secret: 'SECRET_P', cano: '87654321', prdt: '22' }, { name: 'IRP', type: 'irp', app: I_, secret: 'SECRET_I', cano: '11223344', prdt: '29' }, { name: '연금2', type: 'pension', app: Q_, secret: 'SECRET_Q', cano: '55667788', prdt: '22' }];
+            const ISA = { name: 'ISA', cano: '12345678', prdt: '01' };
+            // -- ACCOUNTS parsing: unset / [] = none; any problem = all ignored + one error naming the entry and the reason, never a value
+            for (const raw of [undefined, null, '', '  ', '[]']) assert.deepEqual(parseAccounts(raw, ISA), { accts: [] }, String(raw));
+            { const p = parseAccounts(JS(ACC.slice(0, 2)), ISA); assert.equal(p.error, undefined); assert.deepEqual(p.accts.map(a => [a.name, a.type, a.label, a.APP, a.APP_SECRET, a.CANO, a.ACNT_PRDT_CD]), [['연금저축', 'pension', '연금저축', P_, 'SECRET_P', '87654321', '22'], ['IRP', 'irp', 'IRP', I_, 'SECRET_I', '11223344', '29']]); }
+            const secrets = [...ACC.flatMap(a => [a.app, a.secret, a.cano]), 'SUPERSECRET'];
+            const bad = (name, raw, re) => { const p = parseAccounts(typeof raw === 'string' ? raw : JS(raw), ISA); assert.deepEqual(p.accts, [], name + ': every extra account ignored'); assert.match(p.error, re, name); for (const s of secrets) assert.ok(!p.error.includes(s), `${name} leaks ${s}`); };
+            bad('malformed JSON', '[{"name":"연금저축","app":"SUPERSECRET","type":', /^ACCOUNTS JSON 형식 오류$/); bad('not an array', '{"a":1}', /배열이 아님/);
+            bad('missing field', [ACC[0], { ...ACC[1], secret: undefined }], /#2 IRP: secret 없음/); bad('empty field', [{ ...ACC[0], app: ' ' }], /#1 연금저축: app 없음/);
+            bad('위탁 is not a type', [{ ...ACC[0], type: '위탁' }], /type 알 수 없음 \(pension\|irp\)/); bad('dup name', [ACC[0], { ...ACC[1], name: '연금저축' }], /#2 연금저축: name 중복/);
+            bad('ISA name', [{ ...ACC[0], name: 'ISA' }], /name 중복/); bad('dup account', [ACC[0], { ...ACC[1], cano: ACC[0].cano, prdt: ACC[0].prdt }], /#2 IRP: 계좌 중복/);
+            bad('same account as ISA', [{ ...ACC[0], cano: '12345678', prdt: '01' }], /ISA와 같은 cano\+prdt/); bad('cano format', [{ ...ACC[0], cano: '1234567' }], /cano 형식 오류/); bad('prdt format', [{ ...ACC[0], prdt: '2' }], /prdt 형식 오류/);
+            bad('4 accounts', [...ACC, { ...ACC[0], name: 'x', cano: '99999999' }], /4개 \(최대 3개\)/); bad('null entry', [ACC[0], null], /#2: 객체가 아님/); bad('numeric cano', [{ ...ACC[0], cano: 87654321 }], /cano 없음/); bad('name too long', [{ ...ACC[0], name: 'x'.repeat(21) }], /name 20자 초과/);
+            // -- IRP mapping fixture (TTTC2208R; field names unverified live): zero-quantity rows skipped, missing price derived, anything missing throws
+            const IRP1 = [{ pdno: '00000Y', prdt_name: 'irp etf', hldg_qty: '4', prpr: '1000', evlu_amt: '4000', pchs_amt: '3600' }, { pdno: '00000Q', prdt_name: 'gone', hldg_qty: '0', evlu_amt: '0', pchs_amt: '0' }, { pdno: 'FUND01', prdt_name: 'no price', hldg_qty: '10', evlu_amt: '2500', pchs_amt: '2000' }];
+            assert.deepEqual(mapIrp(IRP1, [{ dnca_tot_amt: '500' }]), { cash: 500, purchase: 5600, holdings: [{ pdno: '00000Y', prdt_name: 'irp etf', hldg_qty: 4, prpr: 1000, evlu_amt: 4000, pchs_amt: 3600 }, { pdno: 'FUND01', prdt_name: 'no price', hldg_qty: 10, prpr: 250, evlu_amt: 2500, pchs_amt: 2000 }] });
+            assert.deepEqual(mapIrp([], { dnca_tot_amt: '7' }), { cash: 7, purchase: 0, holdings: [] }); // empty account, output2 as an object
+            for (const [name, o1, o2, re] of [['no cash', IRP1, [{}], /output2\.dnca_tot_amt/], ['cash text', IRP1, [{ dnca_tot_amt: 'x' }], /dnca_tot_amt/], ['no output2', IRP1, undefined, /dnca_tot_amt/], ['no output1', undefined, [{ dnca_tot_amt: '1' }], /output1/],
+              ['no eval', [{ ...IRP1[0], evlu_amt: undefined }], [{ dnca_tot_amt: '1' }], /evlu_amt/], ['no qty', [{ ...IRP1[0], hldg_qty: '' }], [{ dnca_tot_amt: '1' }], /hldg_qty/], ['no code', [{ ...IRP1[0], pdno: '' }], [{ dnca_tot_amt: '1' }], /pdno/], ['no cost', [{ ...IRP1[0], pchs_amt: 'n/a' }], [{ dnca_tot_amt: '1' }], /pchs_amt/]])
+              assert.throws(() => mapIrp(o1, o2), re, name);
+            // -- stale = latest fetch failed, or older than ACCT_STALE_MS (10 min) while the crons run (KST weekday 09:10-16:00); no balance at all = missing, never zero
+            { const rec = at => ({ ok: { at, cash: 1, purchase: 1, holdings: [] }, err: null }), T = W(10, 30);
+              assert.equal(ACCT_STALE_MS, 600000, 'documented: 10 minutes'); assert.equal(ORDER_MAX_AGE_MS, 3600000, 'documented: 60 minutes');
+              assert.equal(acctState(rec(T - 60e3), T).stale, false); assert.equal(acctState(rec(T - ACCT_STALE_MS), T).stale, false, 'exactly 10 min: not stale'); assert.equal(acctState(rec(T - ACCT_STALE_MS - 1), T).stale, true);
+              assert.equal(acctState(rec(W(15, 55)), W(8, 0, '03')).stale, false, 'closed market: age alone is not stale'); assert.equal(acctState(rec(W(9, 5)), W(9, 9)).stale, false);
+              const f = { ...rec(T - 60e3), err: { at: T, msg: 'x' } }; assert.deepEqual([acctState(f, T).failed, acctState(f, T).stale], [true, true]); assert.equal(acctState({ ...rec(W(15, 55)), err: { at: W(15, 56), msg: 'x' } }, W(20, 0)).stale, true, 'a failure stays stale after hours');
+              assert.equal(acctState({ ...rec(T), err: { at: T - 5e3, msg: 'x' } }, T + 1e3).failed, false, 'an older error does not outlive a later good fetch');
+              for (const r of [undefined, null, {}, { ok: null, err: { at: T } }, { ok: { at: T, cash: NaN, purchase: 1, holdings: [] } }, { ok: { at: T, cash: 1, purchase: 1 } }]) assert.deepEqual(acctState(r, T), { have: false, at: null, failed: false, stale: false }, JS(r)); }
+            // -- pure combined math: a class row's eval includes what is held elsewhere (row.extra); view-only cash only in the total; the ISA never sells what it does not hold
+            { const x = compute({ rows: [{ target: 0.5, price: 1000, qty: 10, extra: 3000 }, { target: 0.5, price: 500, qty: 0, extra: 10000 }], cash: 6000, cashExtra: 1700 });
+              assert.equal(x.stockEval, 23000); assert.equal(x.total, 30700); near(x.rows[0].weight, 13000 / 23000, 'weight'); near(x.rows[1].diffPp, (10000 / 23000 - 0.5) * 100, 'diff'); assert.equal(x.base, 29000);
+              assert.equal(compute({ rows: R(), cash: 5000 }).total, 20000, 'no extras: unchanged');
+              assert.throws(() => compute({ rows: [{ target: 1, price: 1, qty: 1, extra: NaN }] }), /invalid number/); assert.throws(() => compute({ rows: R(), cashExtra: NaN }), /invalid number/);
+              const rows = [{ code: '00000A', name: 'a', target: 0.5, price: 1000, qty: 0, extra: 13000 }, { code: '00000B', name: 'b', target: 0.5, price: 500, qty: 0, extra: 10000 }], c = compute({ rows, cash: 0, tolPp: 5 }), pl = rebalPlan({ rows, c, avail: 0, tolPp: 5 });
+              assert.deepEqual([pl.sells, pl.buys, pl.noAction, pl.shortfall], [[], [], false, 1500], 'overweight held outside the ISA: nothing to sell; the underweight one needs cash');
+              const rows2 = [{ ...rows[0], qty: 2, extra: 20000 }, rows[1]], c2 = compute({ rows: rows2, cash: 0 }), p2 = rebalPlan({ rows: rows2, c: c2, avail: 0, tolPp: 5 }); assert.deepEqual(p2.sells.map(s => [s.code, s.qty]), [['00000A', 2]], 'sells at most what the ISA holds (6 wanted)');
+              const P0 = { total: 1000, purchase: 900, cash: 100, cum: 0 }, m0 = snapshotMath({ total: 1500, stockEval: 1350, purchase: 1300, cash: 150, prev: P0, flowAdj: 50 }); // new account: 400 cost + 50 cash + 50 unrealized
+              assert.equal(m0.flow, 500); assert.equal(m0.daily, 0); assert.throws(() => snapshotMath({ total: 1, stockEval: 1, purchase: 1, cash: 1, prev: P0, flowAdj: NaN }), /invalid number/);
+              assert.equal(snapshotMath({ total: 1100, stockEval: 1000, purchase: 900, cash: 200, prev: P0 }).flow, 100, 'flowAdj defaults to 0'); }
+            // -- fakes: the extra accounts' own KIS apps (token, 연금저축 balance, IRP balance); anything else they are asked for is recorded in .bad
+            const XB = { [P_]: { cash: '1000', rows: [{ pdno: '00000X', prdt_name: 'x', hldg_qty: '20', prpr: '500', evlu_amt: '10000', pchs_amt: '9000', evlu_pfls_rt: '11.1' }, { pdno: '00000Z', prdt_name: 'z', hldg_qty: '5', prpr: '100', evlu_amt: '500', pchs_amt: '600', evlu_pfls_rt: '-16.7' }] },
+              [I_]: { cash: '500', rows: [{ pdno: '00000A', prdt_name: 'a', hldg_qty: '3', prpr: '1000', evlu_amt: '3000', pchs_amt: '2700' }] }, [Q_]: { cash: '200', rows: [] } };
+            const FIX = W(10, 2), XAPPS = new Map(ACC.map(a => [a.app, a])), XSNAP = SNAP - 180e3;
+            const fixDate = (t, fn) => { const D0 = Date; globalThis.Date = class extends D0 { constructor(...a) { a.length ? super(...a) : super(t); } static now() { return t; } }; return Promise.resolve().then(fn).finally(() => { globalThis.Date = D0; }); };
+            const withX = (k, o = {}) => {
+              const base = globalThis.fetch, c = { calls: [], bad: [], tok: {}, fail: new Set(), data: o.data ?? XB, idx: !!o.idx };
+              globalThis.fetch = async (url, init = {}) => {
+                url = String(url); const J = x => new Response(JSON.stringify(x), { status: 200 }), app = url.includes('tokenP') ? JSON.parse(init.body).appkey : init.headers?.appkey;
+                if (c.idx && url.includes('inquire-index-daily-price')) { k.cnt.n++; return J({ rt_cd: '0', output2: [{ stck_bsop_date: kstDate().replace(/-/g, ''), bstp_nmix_prpr: '2600' }] }); } // index date follows the fake day
+                if (!XAPPS.has(app)) return base(url, init);
+                k.cnt.n++; const a = XAPPS.get(app), path = url.replace(/^https:\/\/[^/]+/, '').split('?')[0]; c.calls.push(`${a.name} ${path}`);
+                if (url.includes('tokenP')) { c.tok[app] = (c.tok[app] || 0) + 1; assert.equal(JSON.parse(init.body).appsecret, a.secret); return J({ access_token: 'T_' + app, expires_in: 86400 }); }
+                assert.equal(init.headers.authorization, 'Bearer T_' + app, 'own token'); assert.equal(init.headers.appsecret, a.secret, 'own secret');
+                if (c.fail.has(app)) return new Response('{"msg1":"boom"}', { status: 500 });
+                const q = Object.fromEntries(new URL(url).searchParams), d = c.data[app];
+                if (path.endsWith('/trading/inquire-balance') && init.headers.tr_id === 'TTTC8434R' && a.type === 'pension') { assert.deepEqual([q.CANO, q.ACNT_PRDT_CD], [a.cano, a.prdt]); return J({ rt_cd: '0', output1: d.rows, output2: [{ prvs_rcdl_excc_amt: d.cash }] }); }
+                if (path.endsWith('/trading/pension/inquire-balance') && init.headers.tr_id === 'TTTC2208R' && a.type === 'irp') { assert.deepEqual([q.CANO, q.ACNT_PRDT_CD, q.ACCA_DVSN_CD, q.INQR_DVSN], [a.cano, a.prdt, '00', '00']); return J({ rt_cd: '0', output1: d.rows, output2: [{ dnca_tot_amt: d.cash }] }); }
+                c.bad.push(path); return J({ rt_cd: '1', msg1: 'unexpected call' }); };
+              c.restore = () => { globalThis.fetch = base; }; return c; };
+            const mkRec = (app, at, extra = {}, d = XB[app]) => ({ ok: { at, cash: Number(d.cash), purchase: d.rows.reduce((t, r) => t + Number(r.pchs_amt), 0), holdings: d.rows.map(r => ({ pdno: r.pdno, prdt_name: r.prdt_name, hldg_qty: +r.hldg_qty, prpr: +r.prpr, evlu_amt: +r.evlu_amt, pchs_amt: +r.pchs_amt })) }, err: null, ...extra });
+            const setCfg = (k, raw) => { k.env.ACCOUNTS = raw; k.env.ORDER_GUARD.g.env.ACCOUNTS = raw; }; // the guard's alarm runs with its own env copy
+            const preload = (k, at, over = {}, data = XB) => { setCfg(k, JS(ACC)); k.kv.set('acct', JS(Object.fromEntries(ACC.filter(a => over[a.name] !== null).map(a => [a.name, over[a.name] ?? mkRec(a.app, at, {}, data[a.app])])))); };
+            const hit = (k, t = FIX + 60e3) => fixDate(t, () => w.fetch(new Request('https://x/', { method: 'POST', headers: { 'X-Webhook-Secret': 'w' } }), k.env, { waitUntil() {} }).then(r => r.json()));
+            const sumP = st => st.patches.filter(p => p.url.includes(SP)).at(-1).body.properties, dashS = st => st.patches.filter(p => p.url.includes(DASH_BLOCK)).at(-1).body.callout.rich_text.map(s => s.text.content).join(''), rowP = (st, id) => st.patches.filter(p => p.url.endsWith('/pages/' + id)).at(-1)?.body.properties;
+            const txtOf = p => p?.rich_text?.map(t => t.text?.content ?? t.plain_text).join('');
+            const portfolio = (st, inc = true) => Object.assign(st, { pf: [['a', '00000A', 0.5, inc ? '' : undefined], ['b', '00000B', 0.5, inc ? '00000X, 00000x ;00000B' : undefined]], holdExtra: { '계좌': { rich_text: [] } } });
+            // -- extra-account cron invocation: own tokens, balances only, last good kept on failure
+            { const k = mk(); setCfg(k, JS(ACC)); const f0 = globalThis.fetch, x = withX(k);
+              let n0 = k.cnt.n; await fixDate(FIX, () => extrasRun(k.env)); const first = k.cnt.n - n0;
+              assert.deepEqual(JSON.parse(k.kv.get('acct')), Object.fromEntries(ACC.map(a => [a.name, mkRec(a.app, FIX)]))); assert.deepEqual(x.bad, []);
+              assert.ok(x.calls.length === 6 && x.calls.every(cl => /\/oauth2\/tokenP$|\/trading\/inquire-balance$|\/trading\/pension\/inquire-balance$/.test(cl)), x.calls.join('|')); // no order / psbl / realized-P&L / quote call
+              assert.deepEqual(['연금저축 /uapi/domestic-stock/v1/trading/inquire-balance', 'IRP /uapi/domestic-stock/v1/trading/pension/inquire-balance'].map(s => x.calls.includes(s)), [true, true]);
+              assert.deepEqual([k.kv.get('token:연금저축'), k.kv.get('token:IRP'), k.kv.get('token:연금2'), k.kv.has('token')], ['T_' + P_, 'T_' + I_, 'T_' + Q_, false], 'own token cache keys, the ISA token untouched');
+              n0 = k.cnt.n; await fixDate(FIX + 300e3, () => extrasRun(k.env)); const warm = k.cnt.n - n0; assert.deepEqual(x.tok, { [P_]: 1, [I_]: 1, [Q_]: 1 }, 'tokens cached');
+              console.log('subrequests: extra-account cron invocation, 3 accounts: cold tokens =', first, '/ warm =', warm); assert.ok(first < 50 && warm < first);
+              x.fail.add(I_); await fixDate(FIX + 600e3, () => extrasRun(k.env)); const st2 = JSON.parse(k.kv.get('acct'));
+              assert.deepEqual(st2['IRP'].ok, mkRec(I_, FIX + 300e3).ok, 'last good balance kept'); assert.equal(st2['IRP'].err.at, FIX + 600e3); assert.match(st2['IRP'].err.msg, /^KIS TTTC2208R 500/); assert.equal(st2['연금저축'].err, null); assert.equal(st2['연금저축'].ok.at, FIX + 600e3);
+              assert.ok(!k.kv.get('acct').includes('SECRET_') && !k.kv.get('acct').includes('APPKEY_'), 'no secret in the stored records');
+              x.fail.delete(I_); await fixDate(FIX + 900e3, () => extrasRun(k.env)); assert.equal(JSON.parse(k.kv.get('acct'))['IRP'].err, null, 'recovers');
+              for (const raw of [undefined, '[]', '[{"name"', JS([{ ...ACC[0], type: '위탁' }])]) { const k2 = mk(); setCfg(k2, raw); const x2 = withX(k2); const m0 = k2.cnt.n; await fixDate(FIX, () => extrasRun(k2.env)); assert.equal(k2.cnt.n, m0, 'nothing configured / invalid: no call, no write ' + raw); assert.equal(x2.calls.length, 0); }
+              // a pension account with more than 3 pages (300 rows) fails instead of returning part of it
+              const k3 = mk(); setCfg(k3, JS([ACC[0]])); withX(k3); const f1 = globalThis.fetch; globalThis.fetch = async (u, i) => { const r = await f1(u, i); return String(u).includes('/trading/inquire-balance') && XAPPS.has(i?.headers?.appkey) ? new Response(await r.text(), { status: 200, headers: { tr_cont: 'M' } }) : r; };
+              await fixDate(FIX, () => extrasRun(k3.env)); assert.match(JSON.parse(k3.kv.get('acct'))['연금저축'].err.msg, /more than 3 pages/); assert.equal(JSON.parse(k3.kv.get('acct'))['연금저축'].ok, null); globalThis.fetch = f0; }
+            await reg('second cron dispatch by minute', async () => { // minute = 1 mod 5 runs only the extra-account fetch (no refresh, no holiday check, no Notion); the cron string in the event is not looked at
+              const toml = (await import('node:fs')).readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8'), crons = [...toml.match(/^crons = \[(.*)\]/m)[1].matchAll(/"([^"]+)"/g)].map(m => m[1].split(' '));
+              assert.equal(crons.length, 2, 'two crons'); assert.equal(crons[0][0], '*/5'); assert.deepEqual(crons[1][0].split(',').map(Number), Array.from({ length: 12 }, (_, i) => 1 + 5 * i), 'second cron on minutes 1,6,...,56'); assert.deepEqual(crons[1].slice(1), crons[0].slice(1), 'same hours and days');
+              const T = m => Date.UTC(2026, 11, 2, 1, m); // 10:mm KST
+              for (const m of [1, 6, 31, 56]) { const k = mk(); setCfg(k, JS(ACC)); withX(k); const pend = []; await fixDate(T(m), async () => { await w.scheduled({ cron: 'anything', scheduledTime: T(m) }, k.env, { waitUntil: p => pend.push(p) }); await Promise.all(pend); });
+                assert.deepEqual(Object.keys(JSON.parse(k.kv.get('acct'))), ['연금저축', 'IRP', '연금2'], 'minute ' + m); assert.equal(k.st.patches.length, 0); assert.ok([...k.kv.keys()].every(key => key === 'acct' || key.startsWith('token:')), [...k.kv.keys()].join()); assert.equal(k.st.holCalls, undefined); }
+              for (const m of [0, 5, 30, 55]) { const k = mk(); portfolio(k.st, false); setCfg(k, JS(ACC)); const x = withX(k), pend = []; await fixDate(T(m), async () => { await w.scheduled({ cron: '1,6,11,16,21,26,31,36,41,46,51,56 0-6 * * MON-FRI', scheduledTime: T(m) }, k.env, { waitUntil: p => pend.push(p) }); await Promise.all(pend); });
+                assert.ok(k.st.patches.length > 0, 'refresh ran at minute ' + m); assert.equal(k.kv.has('acct'), false); assert.deepEqual(x.calls, []); } });
+            // -- backward compatibility: ACCOUNTS unset and [] write exactly the same things (also byte-compared against the pre-change code, see the report)
+            { const snap = async raw => { const k = mk(); portfolio(k.st, false); if (raw !== undefined) setCfg(k, raw); k.kv.set('verdict', '리밸런싱 필요|2026-12-02'); const n0 = k.cnt.n; const j = await hit(k); return { j, n: k.cnt.n - n0, w: JS([k.st.patches, k.st.creates, [...k.kv]]) }; };
+              const u = await snap(undefined), e = await snap('[]'); assert.equal(u.j.ok, true); assert.equal(u.w, e.w); assert.equal(u.n, e.n); assert.ok(!u.w.includes('"계좌"') && !u.w.includes('ISA  총자산'), 'no new column or Overview line without extra accounts'); }
+            // -- combined portfolio: asset classes with a pension ETF in 포함 종목코드, IRP holding the same ticker, one unmapped holding, 연금2 empty
+            const mkX = (data = XB) => { const k = mk(); portfolio(k.st); k.kv.set('verdict', '리밸런싱 필요|2026-12-02'); preload(k, FIX, {}, data); k.x = withX(k, { data }); return k; };
+            { const plain = mk(); portfolio(plain.st, false); plain.kv.set('verdict', '리밸런싱 필요|2026-12-02'); // one harness at a time: mk() installs the global fake fetch
+              let n0 = plain.cnt.n; await hit(plain); const nPlain = plain.cnt.n - n0; const k = mkX(); n0 = k.cnt.n; const j = await hit(k); const nX = k.cnt.n - n0;
+              assert.equal(j.ok, true); assert.deepEqual(k.x.calls, [], 'refresh never calls KIS for the extra accounts'); const s = sumP(k.st);
+              assert.deepEqual([s['총자산'].number, s['주식 평가액'].number, s['예수금'].number, s['투자금액'].number, s['판정'].select.name], [31200, 23500, 7700, 21300, '리밸런싱 필요']); near(s['수익률'].number, 23500 / 21300 - 1, '수익률');
+              const a = rowP(k.st, 'pg00000A'), b = rowP(k.st, 'pg00000B'), z = k.st.creates.find(c => txtOf(c.properties['종목코드']) === '00000Z').properties;
+              assert.equal(s['매수 후 잔액'].number, 6000 - a['매수 금액'].number - b['매수 금액'].number, '매수 후 잔액 = ISA cash minus the ISA spend (not combined cash)'); assert.ok(a['매수 금액'].number + b['매수 금액'].number > 0 && a['매수 금액'].number + b['매수 금액'].number <= 6000, 'only the ISA cash is spent');
+              near(a['현재 비중'].number, 13000 / 23500, 'a weight'); near(a['차이(%p)'].number, (13000 / 23500 - 0.5) * 100, 'a diff'); assert.deepEqual([a['평가액'].number, a['보유 수량'].number, a['현재가'].number, a['상태'].select.name, txtOf(a['계좌'])], [13000, 13, 1000, '초과', 'ISA, IRP']); near(a['수익률'].number, 1300 / 11700, 'a return');
+              near(b['현재 비중'].number, 10000 / 23500, 'b weight'); assert.deepEqual([b['평가액'].number, b['보유 수량'].number, b['현재가'].number, b['상태'].select.name, txtOf(b['계좌'])], [10000, 0, 500, '부족', '연금저축']); near(b['수익률'].number, 1000 / 9000, 'b return');
+              assert.deepEqual([z['평가액'].number, z['보유 수량'].number, z['목표 비중'].number, txtOf(z['계좌']), z['종목명'].title[0].text.content], [500, 5, 0, '연금저축', 'z']);
+              const msg = txtOf(s['메시지']); assert.match(msg, /다른 계좌 보유 중 포트폴리오에 없는 종목\(목표 0%, 주문 안 함\): z\(연금저축\)/); assert.ok(!/조회 실패|잔고 미조회/.test(msg), msg);
+              const d = dashS(k.st); assert.match(d, /^평가금액  ₩23,500 [^\n]*\n투자금액 ₩21,300  ·  예수금 ₩7,700  ·  총자산 ₩31,200\n\n포트폴리오 상태  리밸런싱 필요 · 목표 비중 이탈\n\nISA  총자산 ₩16,000 · 예수금 ₩6,000\n연금저축  총자산 ₩11,500 · 예수금 ₩1,000\nIRP  총자산 ₩3,500 · 예수금 ₩500\n연금2  총자산 ₩200 · 예수금 ₩200\n\n[^\n]* 갱신$/); assert.ok(!/조회 실패/.test(d));
+              console.log('subrequests: refresh (button), 3 extra accounts with an unmapped holding (1 hold-row create) =', nX, '/ without extra accounts =', nPlain); assert.ok(nX <= nPlain + 2);
+              const mapped = { ...XB, [P_]: { cash: '1000', rows: [XB[P_].rows[0]] } }, km = mkX(mapped); n0 = km.cnt.n; await hit(km); assert.equal(km.cnt.n - n0, nPlain + 1, 'every holding mapped: plain + 1 KV read'); assert.equal(km.st.creates?.length ?? 0, 0); }
+            // -- 계좌 column missing from the holdings table: skipped with one note, nothing fails; the first refresh into an empty table creates rows without it
+            { const k = mkX(); delete k.st.holdExtra; const j = await hit(k); assert.equal(j.ok, true); assert.ok(!JS(k.st.patches).includes('"계좌"') && !JS(k.st.creates || []).includes('"계좌"')); assert.equal((txtOf(sumP(k.st)['메시지']).match(/'계좌' 칸 없음/g) || []).length, 1);
+              const e = mkX(); e.st.hold = []; await hit(e); assert.ok(!JS(e.st.creates).includes('"계좌"')); assert.equal(e.st.creates.length, 3, 'a, b, z created'); }
+            { const k = mkX(); k.st.pf = k.st.pf.map(([n, c, t]) => [n, c, t]); await hit(k); assert.match(txtOf(sumP(k.st)['메시지']), /'포함 종목코드' 칸 없음/); } // portfolio column missing: noted; the pension ETF is then an unmapped holding
+            // -- stale / failed / missing: last good balance, never zero
+            { const k = mkX(); k.x.fail.add(I_); await fixDate(FIX + 300e3, () => extrasRun(k.env)); const j = await hit(k, FIX + 360e3); assert.equal(j.ok, true);
+              const s = sumP(k.st), d = dashS(k.st); assert.equal(s['총자산'].number, 31200, 'failed IRP keeps its last good value'); assert.match(txtOf(s['메시지']), /계좌 IRP 조회 실패 10:02 기준 값 사용 \(KIS TTTC2208R 500/); assert.ok(!/계좌 연금저축 조회 실패/.test(txtOf(s['메시지'])));
+              assert.match(d, /\nIRP  총자산 ₩3,500 · 예수금 ₩500 · 조회 실패 10:02 기준\n/); assert.ok(!/연금저축  [^\n]*조회 실패/.test(d)); }
+            { const at = FIX - 60e3;
+              for (const [label, t, want] of [['9 min: fresh', at + 9 * 60e3, false], ['10 min: fresh', at + ACCT_STALE_MS, false], ['10 min + 1 ms: stale', at + ACCT_STALE_MS + 1, true], ['closed market (20:00): age alone is fine', W(20, 0), false], ['weekend noon', W(12, 0, '05'), false]]) {
+                const k = mkX(); preload(k, at); await hit(k, t); const d = dashS(k.st); assert.equal(/조회 실패 10:01 기준/.test(d), want, label); assert.equal(sumP(k.st)['총자산'].number, 31200, label + ': same total, never zero'); assert.equal(/조회 실패/.test(txtOf(sumP(k.st)['메시지'])), want, label); }
+              const k = mkX(); preload(k, at, { IRP: null }); await hit(k); const s = sumP(k.st); assert.match(txtOf(s['메시지']), /계좌 IRP 잔고 미조회: 합산에서 제외/); assert.match(dashS(k.st), /\nIRP  조회 전\n/); assert.equal(s['총자산'].number, 27700, 'the unfetched account is left out and said so'); }
+            // -- previews: orders only in the ISA (class tickers); class gaps the ISA cannot close are listed with their accounts; the extra accounts are never called
+            { const D = { ...XB, [P_]: { cash: '1000', rows: [XB[P_].rows[0]] }, [I_]: { cash: '500', rows: [{ ...XB[I_].rows[0], hldg_qty: '20', evlu_amt: '20000', pchs_amt: '18000' }] } }, k = mkX(D); k.st.holdA = '0'; // the ISA holds no A: the overweight class a sits in the IRP only
+              const rj = await fixDate(FIX + 30e3, async () => (await rebalPreview(k.env, new Date(FIX + 30e3))).json()); assert.equal(rj.ok, true, JS(rj));
+              assert.deepEqual(rj.items.map(i => [i.code, i.side]), [['00000B', 'buy']]); assert.equal(rj.items[0].qty, 7); assert.deepEqual(k.x.calls, []);
+              assert.deepEqual(rj.notes.filter(n => /조정 필요/.test(n)), ['IRP에서 조정 필요: a +7.1%p', '연금저축에서 조정 필요: b -11.4%p'], rj.notes.join('|')); assert.match(k.callout(), /\nIRP에서 조정 필요: a \+7\.1%p\n연금저축에서 조정 필요: b -11\.4%p\n/);
+              const bj = await fixDate(FIX + 40e3, async () => (await orderPreview(k.env, new Date(FIX + 40e3))).json()); assert.ok(bj.items.every(i => ['00000A', '00000B'].includes(i.code)) && bj.items.length >= 1); assert.deepEqual(k.x.calls, []); assert.ok(bj.notes.some(n => /IRP에서 조정 필요: a \+/.test(n)), bj.notes.join('|'));
+              await fixDate(FIX + 50e3, async () => { await rebalPreview(k.env, new Date(FIX + 50e3)); const r = await orderExecute(k.env, new Date(FIX + 60e3), () => new Date(FIX + 60e3), k.ctx); assert.equal(r.status, 200); await k.drain(); });
+              assert.equal(k.st.orders.length, 1); assert.deepEqual([k.st.orders[0].PDNO, k.st.orders[0].CANO, k.st.orders[0].ACNT_PRDT_CD], ['00000B', '12345678', '01'], 'ISA only'); assert.deepEqual(k.x.calls, [], 'no extra-account call in the whole order path'); }
+            for (const [label, over, at, re] of [['older than 60 min', {}, FIX - ORDER_MAX_AGE_MS - 1e3, /분 넘게 갱신 안 됨/]]) { // a wrong total never feeds an order plan (an account that has never had a balance is simply not part of it)
+              const k = mkX(); preload(k, at, over); const j = await fixDate(FIX + 60e3, async () => (await orderPreview(k.env, new Date(FIX + 60e3))).json()); assert.equal(j.ok, false, label); assert.match(j.error, re, label);
+              const r = await fixDate(FIX + 60e3, async () => (await rebalPreview(k.env, new Date(FIX + 60e3))).json()); assert.equal(r.ok, false, label); assert.equal(k.st.orders.length, 0); }
+            { const k = mkX(); preload(k, FIX - 30 * 60e3); const j = await fixDate(FIX + 60e3, async () => (await orderPreview(k.env, new Date(FIX + 60e3))).json()); assert.equal(j.ok, true, 'stale but under 60 min: plans with the last good balance'); assert.ok(j.notes.some(n => /계좌 .* 조회 실패 09:32 기준 값 사용/.test(n)), j.notes.join('|')); }
+            // -- invalid ACCOUNTS: the ISA keeps working unchanged, one note, no secret anywhere
+            { const raw = '[{"name":"연금저축","type":"pension","app":"SUPERSECRET","secret":"SUPERSECRET","cano":"87654321","prdt":"22"}', plain = mk(); portfolio(plain.st, false); plain.kv.set('verdict', '리밸런싱 필요|2026-12-02'); await hit(plain);
+              const k = mk(); portfolio(k.st, false); setCfg(k, raw); k.kv.set('verdict', '리밸런싱 필요|2026-12-02'); const j = await hit(k); assert.equal(j.ok, true); const s = sumP(k.st), ps = sumP(plain.st);
+              for (const key of ['총자산', '주식 평가액', '예수금', '투자금액', '수익률', '판정']) assert.deepEqual(s[key], ps[key], key); assert.equal(txtOf(s['메시지']), 'ACCOUNTS JSON 형식 오류: 추가 계좌 제외'); assert.ok(!k.kv.has('acct'));
+              assert.equal(dashS(k.st), dashS(plain.st).replace(/\n\n([^\n]* 갱신)$/, '\n\nACCOUNTS JSON 형식 오류: 추가 계좌 제외\n\n$1'), 'Overview = today + one note line');
+              assert.ok(![k.st.patches, k.st.creates || [], [...k.kv]].some(x => JS(x).includes('SUPERSECRET')), 'no secret echoed');
+              const pj = await fixDate(FIX, async () => (await orderPreview(k.env, new Date(FIX))).json()); assert.equal(pj.ok, true); assert.ok(!JS(k.st.patches).includes('SUPERSECRET')); }
+            // -- review fixes: each test below failed before its fix (run with REG_PROBE=1 to print pass/FAIL per test instead of stopping)
+            await reg('account names: trimmed, no empty/control/reserved/ISA, duplicates on trimmed names', async () => {
+              const one = (name, o = {}) => parseAccounts(JS([{ ...ACC[0], name }]), { ...ISA, ...o });
+              assert.deepEqual(one('  연금  ').accts.map(a => a.name), ['연금'], 'trimmed');
+              bad('trimmed duplicates', [{ ...ACC[0], name: '연금' }, { ...ACC[1], name: '연금 ' }], /#2 연금: name 중복/);
+              for (const n of ['__proto__', 'constructor', 'prototype', 'ISA', 'isa', 'Isa', '연\u0007금', '연\u0000금', '\u007f']) assert.match(one(n).error ?? 'accepted', /name 사용 불가|name 중복/, JS(n));
+              assert.match(one('my isa', { name: 'My ISA' }).error ?? 'accepted', /name 중복/, 'ISA_NAME value, any case'); assert.match(one('   ').error, /name 없음/); assert.ok(!one('toString').error, 'ordinary names that are inherited keys are fine (lookups use own properties)');
+              assert.ok(!one('연\u0007금').error?.includes('\u0007'), 'no control char echoed'); });
+            await reg('stored account map has no prototype lookups', async () => {
+              const k = mk(); setCfg(k, JS([{ ...ACC[0], name: ' toString ' }, ACC[1]])); const x = withX(k); await fixDate(FIX, () => extrasRun(k.env)); const st = JSON.parse(k.kv.get('acct'));
+              assert.deepEqual(Object.keys(st), ['toString', 'IRP']); assert.equal(Object.getPrototypeOf(st.toString.ok.holdings), Array.prototype); assert.equal(k.kv.get('token:toString'), 'T_' + P_, 'trimmed name in the token key'); assert.deepEqual(x.bad, []); });
+            await reg('compute: extra counts without a price; dup rows carry none', async () => {
+              const x = compute({ rows: [{ target: 0.5, price: null, qty: 0, extra: 5000 }, { target: 0.5, price: 100, qty: 50 }], cash: 0 });
+              assert.equal(x.stockEval, 10000); near(x.rows[1].weight, 0.5, 'other row weight'); assert.equal(x.rows[0].eval, null, 'the row itself keeps its null status');
+              const d = compute({ rows: [{ code: 'A', target: 0.5, price: 100, qty: 10, extra: 100 }, { code: 'A', target: 0.5, price: 100, qty: 10, extra: 100 }], cash: 0 }); assert.equal(d.stockEval, 1100, 'a repeated code is not counted twice, extra included'); });
+            await reg('rebalPlan: overweight held only outside the ISA stays outside tolerance', async () => {
+              const rows = [{ code: '00000A', name: 'a', target: 0.4, price: 1000, qty: 0, extra: 46000 }, { code: '00000B', name: 'b', target: 0.3, price: 500, qty: 54 }, { code: '00000C', name: 'c', target: 0.3, price: 300, qty: 90 }], c = compute({ rows, cash: 0, tolPp: 5 }), pl = rebalPlan({ rows, c, avail: 0, tolPp: 5 });
+              assert.deepEqual(c.rows.map(r => r.status), ['초과', '정상', '정상']); assert.deepEqual([pl.sells, pl.buys, pl.noAction, pl.buysOnly], [[], [], false, false]); assert.deepEqual(pl.stuck, [{ code: '00000A', name: 'a' }]);
+              const ok = rebalPlan({ rows: rows.map(r => ({ ...r, extra: undefined, qty: r.code === '00000A' ? 40 : r.qty })), c: compute({ rows: rows.map(r => ({ ...r, extra: undefined, qty: r.code === '00000A' ? 40 : r.qty })), cash: 0 }), avail: 0, tolPp: 5 }); assert.deepEqual(ok.stuck, [], 'no extra holdings: nothing stuck'); });
+            await reg('refresh with valid ACCOUNTS but no extra balance (never fetched / wrong app key / KV down): no error, no notification, never blocks', async () => {
+              const rec = o => JS(Object.fromEntries(ACC.map(a => [a.name, o])));
+              for (const [label, setup, re] of [['never fetched', () => {}, /계좌 연금저축 잔고 미조회/], ['wrong app key', k => k.kv.set('acct', rec({ ok: null, err: { at: FIX, msg: 'KIS token 401' } })), /잔고 미조회: 합산에서 제외 \(KIS token 401\)/],
+                ['KV down', k => { const g = k.env.KIS_CACHE.get; k.env.KIS_CACHE.get = async key => { if (key === 'acct') throw new Error('kv down'); return g(key); }; }, /추가 계좌 잔고를 읽지 못함 \(KV: kv down\)/]]) {
+                const k = mk(); portfolio(k.st, false); k.kv.set('verdict', '리밸런싱 필요|2026-12-02'); setCfg(k, JS(ACC)); setup(k); const j = await hit(k);
+                assert.equal(j.ok, true, label + ' ' + JS(j)); const s = sumP(k.st); assert.equal(s['판정'].select.name, '리밸런싱 필요'); assert.deepEqual([s['총자산'].number, s['예수금'].number], [16000, 6000], label + ': ISA only, nothing counted as 0 of an account');
+                assert.equal((k.st.comments ?? []).length, 0, label + ': no failure notification'); assert.equal(txtOf(rowP(k.st, 'pg00000A')['계좌']), 'ISA'); assert.match(txtOf(s['메시지']), re, label); assert.match(dashS(k.st), /\n연금저축  조회 전\n/); } });
+            await reg('never-fetched account blocks nothing: previews proceed with a note; the 60-min refusal is only for a stale good balance', async () => {
+              const k = mkX(); preload(k, FIX, { IRP: null }); const j = await fixDate(FIX + 60e3, async () => (await orderPreview(k.env, new Date(FIX + 60e3))).json()); assert.equal(j.ok, true, JS(j)); assert.ok(j.notes.some(n => /계좌 IRP 잔고 미조회: 합산에서 제외/.test(n)), j.notes.join('|'));
+              const r = await fixDate(FIX + 70e3, async () => (await rebalPreview(k.env, new Date(FIX + 70e3))).json()); assert.equal(r.ok, true, JS(r));
+              const o = mkX(); preload(o, FIX - ORDER_MAX_AGE_MS - 1e3, { IRP: null }); const jo = await fixDate(FIX + 60e3, async () => (await orderPreview(o.env, new Date(FIX + 60e3))).json()); assert.equal(jo.ok, false, 'the other accounts are stale > 60 min'); assert.match(jo.error, /분 넘게 갱신 안 됨/); assert.ok(!/IRP/.test(jo.error)); });
+            await reg('KV read failure is reported as such: extras cron keeps the last good balance; previews say so', async () => {
+              const k = mk(); setCfg(k, JS(ACC)); const x = withX(k); await fixDate(FIX, () => extrasRun(k.env)); const before = k.kv.get('acct'), g = k.env.KIS_CACHE.get, p = k.env.KIS_CACHE.put, puts = [];
+              k.env.KIS_CACHE.get = async key => { if (key === 'acct') throw new Error('kv down'); return g(key); }; k.env.KIS_CACHE.put = async (key, v, o) => { puts.push(key); return p(key, v, o); }; x.calls.length = 0;
+              await fixDate(FIX + 300e3, () => extrasRun(k.env)); assert.ok(!puts.includes('acct'), 'no write over the stored balances'); assert.equal(k.kv.get('acct'), before); k.env.KIS_CACHE.get = g; k.env.KIS_CACHE.put = p;
+              const m = mkX(); const g2 = m.env.KIS_CACHE.get; m.env.KIS_CACHE.get = async key => { if (key === 'acct') throw new Error('kv down'); return g2(key); };
+              const j = await fixDate(FIX + 60e3, async () => (await orderPreview(m.env, new Date(FIX + 60e3))).json()); assert.equal(j.ok, false); assert.match(j.error, /추가 계좌 잔고를 읽지 못함 \(KV: kv down\)/); assert.ok(!/미조회/.test(j.error)); });
+            await reg('rebal preview: overweight held only in the IRP is not "no action" and is listed', async () => {
+              const D = { ...XB, [P_]: { cash: '0', rows: [] }, [I_]: { cash: '0', rows: [{ ...XB[I_].rows[0], hldg_qty: '46', evlu_amt: '46000', pchs_amt: '40000' }] } }, k = mkX(D); k.st.holdA = '0'; k.st.cash = '0'; k.st.psbl = '0';
+              Object.assign(k.st, { pf: [['a', '00000A', 0.4, ''], ['b', '00000B', 0.3, ''], ['c', '00000C', 0.3, '']], moreHold: [{ pdno: '00000B', prdt_name: 'b', hldg_qty: '54', prpr: '500', evlu_amt: '27000', pchs_amt: '27000', evlu_pfls_rt: '0' }, { pdno: '00000C', prdt_name: 'c', hldg_qty: '90', prpr: '300', evlu_amt: '27000', pchs_amt: '27000', evlu_pfls_rt: '0' }] });
+              const rj = await fixDate(FIX + 30e3, async () => (await rebalPreview(k.env, new Date(FIX + 30e3))).json()); assert.equal(rj.ok, true, JS(rj)); assert.equal(rj.items, 0); assert.ok(!/조정 불필요/.test(rj.verdict), rj.verdict); assert.match(rj.verdict, /해소 불가/);
+              assert.match(rj.message, /IRP에서 조정 필요: a \+6\.0%p/); assert.deepEqual(k.st.orders, []); assert.match(k.callout(), /IRP에서 조정 필요: a \+6\.0%p/); });
+            await reg('class ticker without a price: order paths refuse, extra holdings still count', async () => {
+              const k = mkX(); delete k.st.quote['00000B']; const j = await fixDate(FIX + 60e3, async () => (await orderPreview(k.env, new Date(FIX + 60e3))).json()); assert.equal(j.ok, false); assert.match(j.error, /시세 실패/);
+              const h = await hit(k); assert.equal(h.ok, true); assert.equal(sumP(k.st)['주식 평가액'].number, 23500, 'the pension ETF of class b is in the stock eval although b has no price'); });
+            await reg('unmapped rows: rows that already have a hold row are written first (no create + archive flip)', async () => {
+              const us = (n, ev) => Array.from({ length: n }, (_, i) => ({ pdno: '0000U' + i, prdt_name: 'u' + i, hldg_qty: '1', prpr: String(ev(i)), evlu_amt: String(ev(i)), pchs_amt: '100' })), arch = st => st.patches.filter(p => p.body.archived);
+              const data = ev => ({ ...XB, [P_]: { cash: '0', rows: us(9, ev) }, [I_]: { cash: '0', rows: [] } }), D0 = data(i => (i >= 7 ? 900 : 100 + i));
+              const k = mkX(D0); Object.assign(k.st, { hold: [['a', '00000A'], ['b', '00000B'], ...Array.from({ length: 7 }, (_, i) => ['u' + i, '0000U' + i])] }); const j = await hit(k); assert.equal(j.ok, true, JS(j));
+              assert.equal((k.st.creates ?? []).length, 0, 'u7/u8 are bigger but the 7 existing rows keep their place'); assert.equal(arch(k.st).length, 0); for (let i = 0; i < 7; i++) assert.ok(rowP(k.st, 'pg0000U' + i), 'u' + i + ' patched'); assert.match(txtOf(sumP(k.st)['메시지']), /2종목은 표에 올리지 않음/);
+              preload(k, FIX + 100e3, {}, data(i => (i === 3 ? 5000 : 100 + i))); k.st.patches.length = 0; await hit(k, FIX + 160e3); assert.equal((k.st.creates ?? []).length, 0); assert.equal(arch(k.st).length, 0, 'balances shifting does not flip the written set'); });
+            // -- budget: the existing scenarios again with 3 extra accounts configured (extras hold class tickers and one unmapped code; their own cron fetched them, here they are only read)
+            { let XAT = FIX, XU = 0; const xHold = c => { const at = XAT - 180e3, rows = [{ pdno: '00000B', prdt_name: 'b', hldg_qty: '1', prpr: '500', evlu_amt: '500', pchs_amt: '500' }, { pdno: '00000A', prdt_name: 'a', hldg_qty: '1', prpr: '1000', evlu_amt: '1000', pchs_amt: '900' }, ...Array.from({ length: XU }, (_, i) => ({ pdno: '0000U' + i, prdt_name: 'u' + i, hldg_qty: '1', prpr: '100', evlu_amt: '100', pchs_amt: '100' }))];
+                const d = { [P_]: { cash: '300', rows }, [I_]: { cash: '100', rows: [rows[0]] }, [Q_]: { cash: '0', rows: [] } }; preload(c, at, {}, d); c.x = withX(c, { data: d }); for (let i = 0; i < XU; i++) c.st.hold.push(['u' + i, '0000U' + i]); }; // hold rows of the unmapped codes exist already (steady state: patched, not created)
+              const both = async fn => { XHOOK = null; const a = await fn(); XHOOK = xHold; try { return [a, await fn()]; } finally { XHOOK = null; } };
+              const table = [], rec = (name, [a, b], cap = 1) => { table.push([name, a, b]); assert.ok(b <= a + cap, `${name}: ${a} -> ${b} (allowed +${cap})`); };
+              const bp = async () => { const k = EN(8, false); k.st.cash = '16000'; k.st.psbl = '1700'; const n0 = k.cnt.n; const j = await fixDate(FIX, async () => (await orderPreview(k.env, noon)).json()); assert.equal(j.ok, true, JS(j)); if (k.x) assert.deepEqual(k.x.calls, []); return k.cnt.n - n0; };
+              rec('buy preview, 8 rows, 5 unheld', await both(bp));
+              const rp = async () => { const k = EN(8, true); const n0 = k.cnt.n; const j = await fixDate(FIX, async () => (await rebalPreview(k.env, noon)).json()); assert.equal(j.ok, true, JS(j)); if (k.x) assert.deepEqual(k.x.calls, []); return k.cnt.n - n0; };
+              rec('rebal preview, 8 rows', await both(rp));
+              rec('limit execute 1 buy + post-execute refresh, 8 rows, 5 unheld', await both(() => fixDate(FIX, () => buyRefresh(8, false)))); rec('limit execute 1 buy + post-execute refresh, 8 rows, all held', await both(() => fixDate(FIX, () => buyRefresh(8, true))));
+              for (const [n, held] of [[8, true], [8, false], [10, true], [10, false]]) { const [a, b] = await both(() => cronCase(n, held)); rec(`cron ${n} rows${held ? '' : ', unheld'}`, [a.cron, b.cron]); rec(`cron ${n} rows${held ? '' : ', unheld'}: its alarm`, [a.alarm, b.alarm], 0); }
+              XU = 5; // worst case for the 5-minute refresh: 5 unmapped holdings too (written to the table only below BIG_BOARD rows); absolute limit = measured worst 33 + 1
+              for (const [n, held, lim] of [[8, false, 34], [10, false, 34], [8, true, 34]]) { const [a, b] = await both(() => cronCase(n, held)); table.push([`cron ${n} rows${held ? '' : ', unheld'}, +5 unmapped extra-account holdings`, a.cron, b.cron]); assert.ok(b.cron <= lim, `unmapped worst ${n} ${b.cron}`); }
+              XU = 0; XAT = SNAP;
+              for (const [n, held] of [[2, true], [8, false]]) {
+                const a = await snapRunCase(n, held); a.restore(); XHOOK = xHold; let b; try { b = await snapRunCase(n, held); } finally { XHOOK = null; } b.restore();
+                assert.ok(num(dayRowOf(b.pages, SNAP), '총자산') > num(dayRowOf(a.pages, SNAP), '총자산'), 'snapshot is combined'); rec(`snapshot day, ${n} rows: cron path`, [a.u.cron, b.u.cron]); rec(`snapshot day, ${n} rows: fill alarm`, [a.u.fillAlarm, b.u.fillAlarm], 0); rec(`snapshot day, ${n} rows: snapshot invocation`, [a.used, b.used]); }
+              console.log('subrequests with 3 extra accounts configured (without -> with):'); for (const [name, a, b] of table) console.log(`  ${name}: ${a} -> ${b}`); }
+            // -- snapshot on combined values
+            { const pre = (over, data) => k => { preload(k, XSNAP, over, data); k.x = withX(k, { idx: true, data }); };
+              const sums = { t: 15200, p: 12300, c: 1700, ev: 13500 }; // 연금저축 11,500 + IRP 3,500 + 연금2 200
+              const r0 = await snapRunCase(2, true), d0 = dayRow(r0.pages); r0.restore();
+              const r1 = await snapRunCase(2, true, { pre: pre() }), d1 = dayRow(r1.pages), flowsKv = () => JSON.parse(r1.k.kv.get('flows'));
+              assert.deepEqual(r1.k.x.calls, [], 'the snapshot never calls KIS for the extra accounts'); const tot = key => num(d1, key) - num(d0, key);
+              assert.deepEqual([tot('총자산'), tot('예수금'), tot('매입금액'), tot('주식 평가액'), tot('순유입')], [sums.t, sums.c, sums.p, sums.ev, sums.t], "a new account's whole balance is an inflow");
+              near(num(d1, '일간 수익률'), num(d0, '일간 수익률'), 'daily unchanged by the new accounts', 1e-12); near(num(d1, '누적 수익률'), num(d0, '누적 수익률'), 'cum unchanged', 1e-12); near(num(d1, '원금'), num(d0, '원금') + sums.t, 'principal');
+              assert.match(d1.properties['비고'].rich_text[0].text.content, /합산 계좌 연금저축, IRP, 연금2: 실현손익 미반영\(순유입=매입금액\+예수금 증감\)/); assert.deepEqual(flowsKv().a, { '2026-12-02': { 연금저축: [9600, 1000, 11500], IRP: [2700, 500, 3500], 연금2: [0, 200, 200] } });
+              assert.ok(!JS(r1.pages).includes('SECRET_') && !JS([...r1.k.kv]).includes('SECRET_'), 'no secret stored');
+              console.log(`subrequests: snapshot day with 3 extra accounts (2 rows): cron path = ${r1.u.cron} (without ${r0.u.cron}) / snapshot invocation = ${r1.used} (without ${r0.used})`); assert.ok(r1.used <= r0.used + 1 && r1.u.cron <= r0.u.cron + 2);
+              // rerun the same day (15:45): same row, same flows.a, one daily row
+              const before = JS(d1.properties), aBefore = JS(flowsKv().a); r1.k.kv.delete('lock'); preload(r1.k, SNAP + 900e3 - 180e3); const u2 = await r1.run1(Date.UTC(2026, 11, 2, 6, 45)); assert.ok(u2.used < 50);
+              assert.equal(r1.pages.filter(p => p.ds === 'daily' && p.properties['일자'].date.start === '2026-12-02').length, 1, 'no duplicate day'); assert.equal(JS(dayRow(r1.pages).properties), before, 'rerun: identical row'); assert.equal(JS(flowsKv().a), aBefore);
+              // next day: a deposit into the pension account is a flow, not a return; flows.a keeps both days
+              const T2 = Date.UTC(2026, 11, 3, 6, 30), dayOf = (r, d) => r.pages.find(p => p.ds === 'daily' && p.properties['일자'].date.start === d);
+              const D2 = { ...XB, [P_]: { ...XB[P_], cash: '1100' } }; r1.k.kv.delete('lock'); preload(r1.k, T2 - 180e3, {}, D2); r1.k.x.data = D2; await r1.run1(T2); const d2 = dayOf(r1, '2026-12-03');
+              assert.ok(d2, 'day 2 written'); assert.equal(num(d2, '순유입'), 100); assert.equal(num(d2, '일간 수익률'), 0); assert.equal(num(d2, '총자산'), num(d1, '총자산') + 100); assert.ok(!/구성 확인 불가/.test(d2.properties['비고'].rich_text[0].text.content));
+              assert.deepEqual(Object.keys(flowsKv().a), ['2026-12-02', '2026-12-03']); assert.deepEqual(flowsKv().a['2026-12-03']['연금저축'], [9600, 1100, 11600]);
+              // flows.a lost: the next day is still written, with a warning that the previous row's account list is unknown
+              const h = flowsKv(); delete h.a; r1.k.kv.set('flows', JS(h)); r1.k.kv.delete('lock'); const T3 = Date.UTC(2026, 11, 4, 6, 30); preload(r1.k, T3 - 180e3, {}, D2); for (const p of r1.pages) p.properties['비고']?.rich_text?.forEach(t => { t.plain_text ??= t.text.content; }); // the fake Notion stores request bodies; the real API returns plain_text await r1.run1(T3); assert.match(dayOf(r1, '2026-12-04').properties['비고'].rich_text[0].text.content, /이전 기록의 계좌 구성 확인 불가/); r1.restore();
+              // a stale account: last good value + 비고 warning, same totals; a never-fetched one: no day at all, said in 메시지
+              const rs = await snapRunCase(2, true, { pre: pre({ IRP: mkRec(I_, XSNAP, { err: { at: SNAP - 60e3, msg: 'KIS TTTC2208R 500' } }) }) }), ds = dayRow(rs.pages); rs.restore();
+              assert.ok(ds, 'day written'); assert.equal(num(ds, '총자산'), num(d1, '총자산'), 'last good value, not 0'); assert.match(ds.properties['비고'].rich_text[0].text.content, /계좌 IRP 조회 실패 15:27 기준 값 사용/);
+              const rm = await snapRunCase(2, true, { pre: pre({ IRP: null }) }), dm = dayRow(rm.pages); assert.ok(dm, 'a never-fetched account does not stop the day'); assert.equal(num(dm, '총자산'), num(d1, '총자산') - 3500, 'written without it'); assert.match(dm.properties['비고'].rich_text[0].text.content, /계좌 IRP 잔고 미조회: 합산 없이 기록/); assert.deepEqual(Object.keys(JSON.parse(rm.k.kv.get('flows')).a['2026-12-02']), ['연금저축', '연금2']);
+              { const T2 = Date.UTC(2026, 11, 3, 6, 30); rm.k.kv.delete('lock'); preload(rm.k, T2 - 180e3); await rm.run1(T2); const dn = rm.pages.find(p => p.ds === 'daily' && p.properties['일자'].date.start === '2026-12-03'); assert.equal(num(dn, '순유입'), 3500, 'its first good balance is an inflow'); assert.equal(num(dn, '일간 수익률'), 0); } rm.restore();
+              // bad ACCOUNTS on the day after an extras day: the ISA alone is recorded; the accounts that were in the previous row leave as a flow (no return effect)
+              const rb = await snapRunCase(2, true, { pre: pre() }), db = dayRow(rb.pages); rb.k.kv.delete('lock'); setCfg(rb.k, '[{"name":"x"'); await rb.run1(Date.UTC(2026, 11, 3, 6, 30));
+              const dn = rb.pages.find(p => p.ds === 'daily' && p.properties['일자'].date.start === '2026-12-03'); assert.ok(dn, 'ISA-only day written'); assert.equal(num(dn, '총자산'), num(db, '총자산') - sums.t); assert.equal(num(dn, '순유입'), -sums.t); near(num(dn, '일간 수익률'), 0, 'no return effect', 1e-12);
+              assert.match(dn.properties['비고'].rich_text[0].text.content, /ACCOUNTS JSON 형식 오류: 추가 계좌 제외/); assert.deepEqual({ ...JSON.parse(rb.k.kv.get('flows')).a['2026-12-03'] }, {}); rb.restore();
+              for (const raw of [undefined, '[]']) { // ACCOUNTS unset or [] the day after an extras row: the accounts leave as a flow, whatever the reason (EDITH: was -14000)
+                const rr = await snapRunCase(2, true, { pre: pre() }), dr0 = dayRow(rr.pages); rr.k.kv.delete('lock'); setCfg(rr.k, raw); await rr.run1(Date.UTC(2026, 11, 3, 6, 30));
+                const dn = rr.pages.find(p => p.ds === 'daily' && p.properties['일자'].date.start === '2026-12-03'); assert.ok(dn, String(raw)); assert.equal(num(dn, '순유입'), -sums.t, String(raw)); near(num(dn, '일간 수익률'), 0, 'no return effect', 1e-12); assert.equal(num(dn, '총자산'), num(dr0, '총자산') - sums.t);
+                assert.match(dn.properties['비고'].rich_text[0].text.content, /계좌 연금저축, IRP, 연금2 제외됨: 잔고 전체를 순유입으로 처리/); assert.deepEqual({ ...JSON.parse(rr.k.kv.get('flows')).a['2026-12-03'] }, {}); rr.restore(); }
+              assert.equal(JSON.parse(r0.k.kv.get('flows')).a, undefined, 'never any extra account: flows has no a, as before');
+              { const rk = await snapRunCase(2, true, { pre: k => { pre()(k); const g = k.env.KIS_CACHE.get; k.env.KIS_CACHE.get = async key => { if (key === 'acct') throw new Error('kv down'); return g(key); }; } }); rk.restore();
+                assert.equal(dayRow(rk.pages), undefined, 'store unreadable: no day written'); assert.match(msg(rk), /스냅샷 건너뜀: 추가 계좌 잔고를 읽지 못함 \(KV: kv down\)/); assert.ok(!/스냅샷 건너뜀: 계좌/.test(msg(rk))); } }
           }
         }
         const pj = await (await orderPreview(EN(8).env, noon)).json(); assert.equal(pj.ok, true); // 8 rows: allowed

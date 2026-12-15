@@ -5,11 +5,18 @@ workers_dev = true
 
 [[kv_namespaces]]
 binding = "KIS_CACHE"
-id = "e03cce08ba874b9f99deafde43ab3191"
+# Placeholder. `npm run setup` writes your account's id into wrangler.local.toml (git-ignored); deploy with `npm run deploy`, not plain `wrangler deploy`.
+id = "SET_BY_NPM_RUN_SETUP"
 
 # KST 09:00-15:55 = UTC 00:00-06:55, Mon-Fri, every 5 min (15:30/15:45 runs capture the close)
 [triggers]
-crons = ["*/5 0-6 * * MON-FRI"]
+# The second cron fetches the extra accounts (ACCOUNTS secret, see README) in an invocation of its own, 1 minute after each refresh slot of the first. It returns at once without the secret.
+# scheduled() tells the two crons apart by the minute (1 mod 5 = extra accounts), so keep the second one on minutes 1,6,...,56. (Workers Free allows 5 cron triggers per account.)
+crons = ["*/5 0-6 * * MON-FRI", "1,6,11,16,21,26,31,36,41,46,51,56 0-6 * * MON-FRI"]
+
+# Extra view-only accounts (연금저축, IRP) are NOT configured here (account numbers and keys are secrets). One secret, a JSON array; fields and rules: README > 설정:
+#   wrangler secret put ACCOUNTS
+#   [{"name":"연금저축","type":"pension","app":"<appkey>","secret":"<appsecret>","cano":"<8 digits>","prdt":"22"},{"name":"IRP","type":"irp","app":"<appkey>","secret":"<appsecret>","cano":"<8 digits>","prdt":"29"}]
 
 # Durable Object: serializes order execute (SQLite-backed, Workers Free ok)
 [[durable_objects.bindings]]
